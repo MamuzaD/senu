@@ -3,10 +3,11 @@ import { basename, join } from "node:path"
 import type { Agent } from "~/detect/manifest.ts"
 import { agentFromProcess, processArgv, run } from "~/detect/panes.ts"
 
+import type { Live } from "../entries.ts"
 import type { Launch } from "../resume.ts"
 import { runningThreads } from "../running.ts"
-import { attentionOf, titleTask, type PaneRow } from "./collect.ts"
-import type { Mux } from "./mux.ts"
+import { attentionOf, screenTail, titleTask, type PaneRow } from "./collect.ts"
+import type { Mux, Spawned } from "./mux.ts"
 
 /** tmux started inside a Rex block inherits REX_BLOCK, so tmux wins. */
 export const inRex = () => !process.env.TMUX && !!process.env.REX_BLOCK
@@ -334,11 +335,63 @@ async function rexInPopup(): Promise<boolean> {
   return !!view && floating(view, process.env.REX_BLOCK ?? "")
 }
 
-export function rexRunArgs(launch: Launch, sessionId: string): string[] {
+export function rexRunArgs(launch: Launch, sessionId: string, flags: string[] = []): string[] {
   const env = Object.entries(launch.env).map(([k, v]) => `${k}=${v}`)
   const argv = env.length ? ["env", ...env, ...launch.argv] : launch.argv
   // Agents are often only on the interactive shell's PATH, as opencode's installer sets it up
-  return ["run", "--json", "--interactive", "-s", sessionId, "-c", launch.cwd, "--", ...argv]
+  return [
+    "run",
+    "--json",
+    "--interactive",
+    "-s",
+    sessionId,
+    "-c",
+    launch.cwd,
+    ...flags,
+    "--",
+    ...argv,
+  ]
+}
+
+async function rexSpawn(launch: Launch, near: Live): Promise<Spawned | string> {
+  const { host, target } = parts(near.paneId)
+  if (host) return `can't launch beside an agent on ${host}`
+  const { session_id } = target
+  // Keep the tab when the agent exits, so a failed start leaves its screen behind
+  const flags = ["--focus=false", "--keep-open"]
+  const { ok, out } = await run([
+    rex(),
+    "--autostart=false",
+    ...rexRunArgs(launch, session_id, flags),
+  ])
+  const created = ok ? (JSON.parse(out) as { window_id: string; block_ids: string[] }) : undefined
+  const blockId = created?.block_ids[0]
+  if (!created || !blockId) return "Rex could not open a tab"
+  // The tab exists now, so locating it is best effort, never "nothing opened"
+  let location = created.window_id
+  try {
+    const view = await call<View>("session.view", { session_id })
+    const tab = view && terminalsIn(view).find((t) => t.blockId === blockId)
+    if (tab) location = `${tab.session}:${tab.windowIndex}`
+  } catch {}
+  return { paneId: paneId(session_id, blockId), location }
+}
+
+// A closed block's agent is gone too
+async function rexExited(id: string): Promise<boolean> {
+  const { host, target } = parts(id)
+  const proc = await call<{ child?: unknown; last_exit?: unknown }>(
+    "com.superlogical.terminal.process",
+    { ...target, args: {} },
+    host,
+  )
+  return !proc || (!proc.child && !!proc.last_exit)
+}
+
+async function rexScreen(id: string): Promise<string> {
+  const { host, target } = parts(id)
+  const args = ["capture", "-s", target.session_id, "-b", target.block_id, "--trim"]
+  return screenTail((await run([...rexOn(host), ...args])).out)
 }
 
 export async function rexOpenWindow(launch: Launch): Promise<boolean> {
@@ -417,4 +470,8 @@ export const rexMux: Mux = {
   resumesInWindow: async (mode) => mode === "window" || (await rexInPopup()),
 
   openWindow: async (launch) => ((await rexOpenWindow(launch)) ? null : "Rex could not open a tab"),
+
+  spawn: rexSpawn,
+  screen: rexScreen,
+  exited: rexExited,
 }

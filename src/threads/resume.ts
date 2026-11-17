@@ -15,9 +15,19 @@ export interface Launch {
 
 // Always set CODEX_HOME so an exported one can't win. Setting CLAUDE_CONFIG_DIR, even to ~/.claude,
 // switches Claude's login, so ~/.claude threads unset an exported one instead.
+export function inProfile(
+  p: { agent: "claude" | "codex"; home: string; cwd: string },
+  args: string[],
+): Launch {
+  if (p.agent === "codex")
+    return { argv: ["codex", ...args], cwd: p.cwd, env: { CODEX_HOME: p.home } }
+  const claude = ["claude", ...args]
+  return p.home === join(home, ".claude")
+    ? { argv: ["env", "-u", "CLAUDE_CONFIG_DIR", ...claude], cwd: p.cwd, env: {} }
+    : { argv: claude, cwd: p.cwd, env: { CLAUDE_CONFIG_DIR: p.home } }
+}
+
 export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home">): Launch {
-  if (t.agent === "codex")
-    return { argv: ["codex", "resume", t.sessionId], cwd: t.cwd, env: { CODEX_HOME: t.home } }
   // OpenCode's shared background service reads its own data directory and ignores the client's
   // XDG_DATA_HOME, so another profile's session needs a private server.
   if (t.agent === "opencode") {
@@ -28,10 +38,10 @@ export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home"
       env: { XDG_DATA_HOME: dirname(t.home) },
     }
   }
-  const claude = ["claude", "--resume", t.sessionId]
-  return t.home === join(home, ".claude")
-    ? { argv: ["env", "-u", "CLAUDE_CONFIG_DIR", ...claude], cwd: t.cwd, env: {} }
-    : { argv: claude, cwd: t.cwd, env: { CLAUDE_CONFIG_DIR: t.home } }
+  return inProfile(
+    { ...t, agent: t.agent },
+    t.agent === "codex" ? ["resume", t.sessionId] : ["--resume", t.sessionId],
+  )
 }
 
 export class ResumeError extends Error {}

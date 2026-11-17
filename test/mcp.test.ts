@@ -19,14 +19,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 
 import { createServer } from "~/mcp/command.ts"
 import { codexConfig, installCommand } from "~/mcp/install.ts"
-import {
-  agentLocation,
-  deliverClaude,
-  deliverCodex,
-  messageText,
-  sender,
-  sendLimiter,
-} from "~/mcp/send.ts"
+import { agentLocation, deliverClaude, messageText, sender, sendLimiter } from "~/mcp/send.ts"
 import { MessageStore } from "~/mcp/store.ts"
 import type { Thread } from "~/threads/thread.ts"
 
@@ -47,10 +40,11 @@ test("Claude socket receives exactly the expected JSONL envelope", async () => {
   })
   await new Promise<void>((resolve) => server.listen(path, resolve))
   try {
-    await deliverClaude(path, "hello\nworld")
+    await deliverClaude(path, "hello\nworld", "target-id")
     await received.promise
     expect(JSON.parse(got)).toEqual({
       type: "user",
+      session_id: "target-id",
       message: { role: "user", content: "hello\nworld" },
     })
     expect(got.endsWith("\n")).toBe(true)
@@ -110,6 +104,7 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
       "read_thread",
       "list_agents",
       "send_message",
+      "launch_agent",
       "wait_for_reply",
     ])
     const result = await client.callTool({
@@ -126,29 +121,6 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
     await client.close()
     await server.close()
   }
-})
-
-test("Codex queue invokes a binary without config overrides and uses the target profile", async () => {
-  const { root } = setup()
-  const binary = join(root, "codex-fixture")
-  const capture = join(root, "args.json")
-  writeFileSync(
-    binary,
-    `#!${process.execPath}\nawait Bun.write(${JSON.stringify(capture)}, JSON.stringify({args:process.argv.slice(2), home:process.env.CODEX_HOME})); console.log("Queued message");`,
-  )
-  chmodSync(binary, 0o755)
-  expect(await deliverCodex({ home: root, sessionId: "target-id" }, "hello", binary)).toBe(
-    "queued in Codex until its turn ends",
-  )
-  expect(JSON.parse(readFileSync(capture, "utf8"))).toEqual({
-    args: ["queue", "--thread", "target-id", "--message", "hello"],
-    home: root,
-  })
-  writeFileSync(binary, `#!${process.execPath}\nconsole.error("no daemon"); process.exit(1);`)
-  const error = await deliverCodex({ home: root, sessionId: "target-id" }, "hello", binary).catch(
-    (e: unknown) => e,
-  )
-  expect(String(error)).toContain("app-server daemon")
 })
 
 test("CLI and stdio MCP run from another cwd with inherited profile restrictions", async () => {
@@ -260,6 +232,13 @@ test("CLI and stdio MCP run from another cwd with inherited profile restrictions
       })
       expect(invalid.isError).toBe(true)
     }
+    const launch = await client.callTool({
+      name: "launch_agent",
+      arguments: { agent: "codex", message: "test", cwd: join(root, "absent") },
+      _meta: { threadId: "other-session" },
+    })
+    expect(launch.isError).toBe(true)
+    expect((launch.content as { text: string }[])[0]!.text).toContain("does not exist")
     const waited = await client.callTool({
       name: "wait_for_reply",
       arguments: { message_id: messageId!, timeout_ms: 1 },

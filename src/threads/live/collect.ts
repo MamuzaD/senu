@@ -38,6 +38,16 @@ export function attentionOf(raw: string): Attention | null {
   return Object.hasOwn(PRIORITY, raw) ? (raw as Attention) : null
 }
 
+/** A captured screen's last `lines` lines, with runs of blank lines cut to one, as on a dead
+ * tmux pane, whose output sits a screen above its exit line. */
+export const screenTail = (out: string, lines = 15) =>
+  out
+    .trimEnd()
+    .replace(/\n(\s*\n){2,}/g, "\n\n")
+    .split("\n")
+    .slice(-lines)
+    .join("\n")
+
 export const liveAttention = (s: AgentState): Attention => (s === "unknown" ? "idle" : s)
 
 // ---------------------------------------------------------------- the daemon

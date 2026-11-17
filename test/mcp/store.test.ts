@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 import { statSync } from "node:fs"
 import { join } from "node:path"
 
+import { DeliveryUncertainError } from "~/mcp/delivery.ts"
 import { MessageStore } from "~/mcp/store.ts"
 
 import { cleanup, setup } from "../chats.ts"
@@ -357,5 +358,90 @@ test("a message to a waiting peer answers its wait without reply_to", async () =
   } finally {
     asker.close()
     peer.close()
+  }
+})
+
+test("a launch result is correlated and survives reopening the parent's store", async () => {
+  const { root } = setup()
+  const path = join(root, "launch.sqlite")
+  const id = crypto.randomUUID()
+  const parent = "codex-work:parent"
+  const child = "codex-work:child"
+  const a = new MessageStore(path)
+  a.launchMessage(id, parent, child, "do the task")
+  a.launchStatus(id, "delivered")
+  a.close()
+  const b = new MessageStore(path)
+  try {
+    await b.send(child, parent, "done", id, async () => "submitted")
+    const reply = await b.waitForReply(id, parent, ["codex-work"], 100)
+    expect(reply.reply?.text).toBe("done")
+    expect(reply.reply?.from).toBe(child)
+    expect(() => b.checkReply("codex-work:other", parent, id)).toThrow()
+    expect(() => b.sent(id, parent, ["codex-personal"])).toThrow()
+  } finally {
+    b.close()
+  }
+})
+
+test("uncertain submissions retain a correlation ID and accept a later reply", async () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "uncertain.sqlite"))
+  try {
+    let attempts = 0
+    const sent = await store.send(from, to, "question", undefined, () => {
+      attempts++
+      return Promise.reject(new DeliveryUncertainError("acceptance is unknown"))
+    })
+    expect(sent).toMatchObject({ uncertain: true, delivery: "acceptance is unknown" })
+    expect(attempts).toBe(1)
+    await store.send(to, from, "late reply", sent.message_id, async () => "submitted")
+    expect((await store.waitForReply(sent.message_id, from, profiles, 100)).reply?.text).toBe(
+      "late reply",
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test("a launch is found by its request key from another process and reports its reply", async () => {
+  const { root } = setup()
+  const path = join(root, "launches.sqlite")
+  const parent = "claude-work:parent"
+  const child = "codex-work:child"
+  const message_id = crypto.randomUUID()
+  const launch = {
+    launch_id: crypto.randomUUID(),
+    request_key: `${parent} r1`,
+    parent,
+    child: null,
+    agent: "codex" as const,
+    profile: "codex-work",
+    cwd: "/work",
+    mux: "tmux",
+    pane_id: "%7",
+    location: "s:2",
+    message_id,
+    state: "open" as const,
+  }
+  const a = new MessageStore(path)
+  a.launchMessage(message_id, parent, child, "do the task")
+  a.launchStatus(message_id, "delivered")
+  a.recordLaunch(launch)
+  expect(() => a.recordLaunch({ ...launch, launch_id: crypto.randomUUID() })).toThrow()
+  a.close()
+  const b = new MessageStore(path)
+  try {
+    expect(b.launchFor("claude-work:other r1")).toBeNull()
+    expect(b.launchFor(launch.request_key)).toMatchObject({ pane_id: "%7", child: null })
+    b.launchUpdate(launch.launch_id, "ready", child)
+    b.launchUpdate(launch.launch_id, "gone")
+    expect(b.launchFor(launch.request_key)).toMatchObject({ state: "gone", child })
+    expect(b.launchesBy(parent)[0]!.replied).toBe(0)
+    await b.send(child, parent, "done", message_id, async () => "submitted")
+    expect(b.launchesBy(parent)[0]!.replied).toBe(1)
+    expect(b.launchesBy(child)).toEqual([])
+  } finally {
+    b.close()
   }
 })

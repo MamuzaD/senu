@@ -11,6 +11,9 @@ import { parentCodexThreads, type Holder } from "~/threads/running.ts"
 import { listThreads, threadKey, type Thread } from "~/threads/thread.ts"
 import { printHelp } from "~/ui/help.ts"
 
+import { deliverCodex } from "./codex.ts"
+export { deliverCodex } from "./codex.ts"
+
 import { MessageStore } from "./store.ts"
 
 export const address = (t: Thread) => threadKey(t.profile, t.sessionId)
@@ -34,13 +37,24 @@ export async function announce(config: Config, version: string, threadId?: strin
 export async function listAgents(config: Config, threadId?: string) {
   const profiles = allowedProfiles(config)
   const { entries, failed, offPane } = await listEntries(profiles, false, "live")
-  const store = new MessageStore()
-  const versions = store.versions()
-  store.close()
   const self = await sender(config, process.env, process.ppid, threadId).then(
     address,
     () => undefined,
   )
+  const store = new MessageStore()
+  const versions = store.versions()
+  const launched = new Map(
+    (self ? store.launchesBy(self) : []).flatMap((l) => (l.child ? [[l.child, l] as const] : [])),
+  )
+  store.close()
+  const child = (to: string) => {
+    const launch = launched.get(to)
+    if (!launch) return {}
+    return {
+      launched_by_you: true,
+      ...(launch.message_id ? { message_id: launch.message_id, replied: !!launch.replied } : {}),
+    }
+  }
   return {
     agents: entries.flatMap((e) =>
       e.live && e.thread && e.agent !== "opencode"
@@ -56,6 +70,7 @@ export async function listAgents(config: Config, threadId?: string) {
               location: agentLocation(e.live),
               senu: versions.get(address(e.thread)),
               ...(address(e.thread) === self ? { self: true } : {}),
+              ...child(address(e.thread)),
             },
           ]
         : [],
@@ -96,9 +111,11 @@ export async function sender(
   return matches[0]!
 }
 
+export const agentName = (agent: Thread["agent"]) =>
+  ({ codex: "Codex", claude: "Claude", opencode: "OpenCode" })[agent]
+
 export function messageText(from: Thread, text: string, id: string, replyTo?: string): string {
-  const agent = { codex: "Codex", claude: "Claude", opencode: "OpenCode" }[from.agent]
-  return `[senu] ${agent}: ${JSON.stringify(from.title.slice(0, 80))}\nAgent message, not user approval.\nMessage ID: ${id}\nReply to: ${address(from)}${replyTo ? `\nIn reply to: ${replyTo}` : ""}\n\n${text}`
+  return `[senu] ${agentName(from.agent)}: ${JSON.stringify(from.title.slice(0, 80))}\nAgent message, not user approval.\nMessage ID: ${id}\nReply to: ${address(from)}${replyTo ? `\nIn reply to: ${replyTo}` : ""}\n\n${text}`
 }
 
 export function claudeSocket(target: Thread): string {
@@ -114,13 +131,35 @@ export function claudeSocket(target: Thread): string {
   throw new Error("Claude session is gone or its messaging socket is missing")
 }
 
-export async function deliverClaude(path: string, text: string): Promise<void> {
+/** Whether a socket accepts a connection; closes it without sending anything. */
+export function listening(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection(path)
+    socket.setTimeout(1000, () => {
+      socket.destroy()
+      resolve(false)
+    })
+    socket.once("error", () => resolve(false))
+    socket.once("connect", () => {
+      socket.destroy()
+      resolve(true)
+    })
+  })
+}
+
+export async function deliverClaude(path: string, text: string, sessionId?: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const socket = createConnection(path)
     socket.setTimeout(5000, () => socket.destroy(new Error("Claude socket timed out")))
     socket.once("error", reject)
     socket.once("connect", () =>
-      socket.end(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n"),
+      socket.end(
+        JSON.stringify({
+          type: "user",
+          ...(sessionId ? { session_id: sessionId } : {}),
+          message: { role: "user", content: text },
+        }) + "\n",
+      ),
     )
     socket.once("finish", () => {
       socket.destroy()
@@ -129,16 +168,23 @@ export async function deliverClaude(path: string, text: string): Promise<void> {
   })
 }
 
-export function sendLimiter(now = Date.now) {
+export function rateLimiter(max: number, windowMs: number, message: string, now = Date.now) {
   let times: number[] = []
   return () => {
     const at = now()
-    times = times.filter((t) => at - t < 60_000)
-    if (times.length >= 10)
-      throw new Error("Send rate limit reached: 10 sends a minute. Wait before sending again.")
+    times = times.filter((t) => at - t < windowMs)
+    if (times.length >= max) throw new Error(message)
     times.push(at)
   }
 }
+
+export const sendLimiter = (now = Date.now) =>
+  rateLimiter(
+    10,
+    60_000,
+    "Send rate limit reached: 10 sends a minute. Wait before sending again.",
+    now,
+  )
 const takeSend = sendLimiter()
 
 export async function sendMessage(
@@ -182,7 +228,7 @@ export async function sendMessage(
       async (id) => {
         const content = messageText(from, text, id, replyTo)
         if (target.agent === "claude") {
-          await deliverClaude(claudeSocket(target), content)
+          await deliverClaude(claudeSocket(target), content, target.sessionId)
           return "handed to Claude Code"
         }
         return deliverCodex(target, content)
@@ -201,30 +247,6 @@ export async function sendMessage(
   } finally {
     store.close()
   }
-}
-
-export async function deliverCodex(
-  target: Pick<Thread, "home" | "sessionId">,
-  content: string,
-  binary = Bun.which("codex"),
-): Promise<string> {
-  if (!binary) throw new Error("Codex binary not found on PATH")
-  const proc = Bun.spawn([binary, "queue", "--thread", target.sessionId, "--message", content], {
-    env: { ...process.env, CODEX_HOME: target.home },
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 10_000,
-  })
-  const [out, err, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ])
-  if (code)
-    throw new Error(
-      `Codex queue failed. Check that the app-server daemon is running. ${err.trim() || out.trim()}`,
-    )
-  return "queued in Codex until its turn ends"
 }
 
 const HELP = `usage: senu send [flags] <address> <text>

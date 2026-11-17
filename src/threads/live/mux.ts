@@ -29,6 +29,17 @@ export interface Mux {
   /** Whether a resumed thread gets its own window rather than this terminal. */
   resumesInWindow(mode: ThreadsConfig["resume"]): Promise<boolean>
   openWindow(launch: Launch): Promise<string | null>
+  /** Opens `launch` in a background window of `near`'s session. */
+  spawn(launch: Launch, near: Live): Promise<Spawned | string>
+  /** The pane's last screen lines, or "" when they can't be read. */
+  screen(paneId: string): Promise<string>
+  /** Whether a spawned pane's command has exited, or the pane is gone. */
+  exited(paneId: string): Promise<boolean>
+}
+
+export interface Spawned {
+  paneId: string
+  location: string
 }
 
 export const mux = (): Mux => (inRex() && !hasTmuxSocket() ? rexMux : tmuxMux)

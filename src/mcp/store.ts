@@ -5,6 +5,8 @@ import { setTimeout } from "node:timers/promises"
 
 import { stateDir } from "~/paths.ts"
 
+import { DeliveryUncertainError } from "./delivery.ts"
+
 export interface Message {
   message_id: string
   from: string
@@ -12,7 +14,26 @@ export interface Message {
   text: string
   reply_to: string | null
   /** `offered` is a reply held for its waiting sender to claim */
-  status: "pending" | "offered" | "delivered" | "failed"
+  status: "pending" | "offered" | "delivered" | "failed" | "uncertain"
+  created_at: number
+}
+
+/** A session Senu opened: who asked for it, where it runs, and the reply it owes. */
+export interface Launch {
+  launch_id: string
+  /** The caller and its request_id, so a retry finds this launch after an MCP restart */
+  request_key: string | null
+  parent: string
+  /** Unknown for an embedded Codex until its thread appears */
+  child: string | null
+  agent: "claude" | "codex"
+  profile: string
+  cwd: string
+  mux: string
+  pane_id: string
+  location: string
+  message_id: string | null
+  state: "open" | "ready" | "exited" | "gone"
   created_at: number
 }
 
@@ -43,6 +64,22 @@ export class MessageStore {
       CREATE INDEX IF NOT EXISTS message_replies ON messages(reply_to, status);
       CREATE TABLE IF NOT EXISTS waits (message_id TEXT PRIMARY KEY, until INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS answers (message_id TEXT PRIMARY KEY, reply_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS launches (
+        launch_id TEXT PRIMARY KEY,
+        request_key TEXT UNIQUE,
+        parent TEXT NOT NULL,
+        child TEXT,
+        agent TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        mux TEXT NOT NULL,
+        pane_id TEXT NOT NULL,
+        location TEXT NOT NULL,
+        message_id TEXT,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS launch_parents ON launches(parent);
       CREATE TABLE IF NOT EXISTS servers (
         address TEXT PRIMARY KEY,
         version TEXT NOT NULL,
@@ -53,6 +90,59 @@ export class MessageStore {
 
   close() {
     this.db.close()
+  }
+
+  /** The launch prompt participates in the same reply protocol as send_message. */
+  launchMessage(id: string, from: string, to: string, text: string) {
+    this.db
+      .query(
+        'INSERT INTO messages (message_id, "from", "to", text, reply_to, status, created_at) VALUES (?, ?, ?, ?, NULL, \'pending\', ?)',
+      )
+      .run(id, from, to, text, Date.now())
+  }
+
+  launchStatus(id: string, status: "delivered" | "failed") {
+    this.db.query("UPDATE messages SET status = ? WHERE message_id = ?").run(status, id)
+  }
+
+  recordLaunch(launch: Omit<Launch, "created_at">) {
+    this.db.query("DELETE FROM launches WHERE created_at < ?").run(Date.now() - RETENTION_MS)
+    this.db
+      .query(
+        `INSERT INTO launches (launch_id, request_key, parent, child, agent, profile, cwd, mux,
+           pane_id, location, message_id, state, created_at)
+         VALUES ($launch_id, $request_key, $parent, $child, $agent, $profile, $cwd, $mux,
+           $pane_id, $location, $message_id, $state, $created_at)`,
+      )
+      .run(
+        Object.fromEntries(
+          Object.entries({ ...launch, created_at: Date.now() }).map(([k, v]) => [`$${k}`, v]),
+        ),
+      )
+  }
+
+  launchFor(requestKey: string) {
+    return this.db
+      .query<Launch, [string]>("SELECT * FROM launches WHERE request_key = ?")
+      .get(requestKey)
+  }
+
+  launchUpdate(id: string, state: Launch["state"], child?: string) {
+    this.db
+      .query("UPDATE launches SET state = ?, child = coalesce(?, child) WHERE launch_id = ?")
+      .run(state, child ?? null, id)
+  }
+
+  /** A caller's launches, newest first, with whether each has answered its first prompt. */
+  launchesBy(parent: string) {
+    return this.db
+      .query<Launch & { replied: number }, [string]>(
+        `SELECT launches.*, EXISTS (
+           SELECT 1 FROM messages WHERE reply_to = launches.message_id
+           AND "from" = launches.child AND status IN ('delivered', 'offered')) AS replied
+         FROM launches WHERE parent = ? ORDER BY rowid DESC`,
+      )
+      .all(parent)
   }
 
   /** Records the Senu version serving a session, for its peers' list_agents. */
@@ -160,24 +250,55 @@ export class MessageStore {
       .immediate()
     if (awaited) {
       const claimed = { message_id: id, delivery: "returned to the waiting sender" }
-      for (const until = Date.now() + claimWindowMs; Date.now() < until; await setTimeout(20))
-        if (this.get(id)?.status === "delivered") return claimed
-      const withdrawn = this.db
-        .query("UPDATE messages SET status = 'pending' WHERE message_id = ? AND status = 'offered'")
-        .run(id).changes
-      if (!withdrawn) return claimed
+      try {
+        for (const until = Date.now() + claimWindowMs; Date.now() < until; await setTimeout(20))
+          if (this.get(id)?.status === "delivered") return claimed
+        const withdrawn = this.db
+          .query(
+            "UPDATE messages SET status = 'pending' WHERE message_id = ? AND status = 'offered'",
+          )
+          .run(id).changes
+        if (!withdrawn) return claimed
+      } catch {
+        return {
+          message_id: id,
+          delivery: "Senu could not confirm whether the waiting sender took the reply",
+          uncertain: true,
+        }
+      }
+    }
+    let delivery: string
+    let uncertain = false
+    try {
+      delivery = await deliver(id)
+    } catch (error) {
+      if (error instanceof DeliveryUncertainError) {
+        delivery = error.message
+        uncertain = true
+      } else {
+        this.db.query("UPDATE messages SET status = 'failed' WHERE message_id = ?").run(id)
+        this.db.query("DELETE FROM waits WHERE message_id = ?").run(id)
+        throw new Error(
+          `Not delivered: ${error instanceof Error ? error.message : String(error)}`,
+          {
+            cause: error,
+          },
+        )
+      }
     }
     try {
-      const delivery = await deliver(id)
-      this.db.query("UPDATE messages SET status = 'delivered' WHERE message_id = ?").run(id)
-      return { message_id: id, delivery }
-    } catch (error) {
-      this.db.query("UPDATE messages SET status = 'failed' WHERE message_id = ?").run(id)
-      this.db.query("DELETE FROM waits WHERE message_id = ?").run(id)
-      throw new Error(`Not delivered: ${error instanceof Error ? error.message : String(error)}`, {
-        cause: error,
-      })
+      this.db
+        .query("UPDATE messages SET status = ? WHERE message_id = ?")
+        .run(uncertain ? "uncertain" : "delivered", id)
+    } catch {
+      return {
+        message_id: id,
+        delivery: `${delivery}. Senu could not save the delivery status`,
+        ...(uncertain ? { uncertain: true } : {}),
+        warning: "The message may already be in the recipient's session. Do not resend.",
+      }
     }
+    return { message_id: id, delivery, ...(uncertain ? { uncertain: true } : {}) }
   }
 
   async waitForReply(
@@ -206,7 +327,9 @@ export class MessageStore {
         const message = this.sent(id, from, profiles)
         const timedOut = Date.now() >= until
         if (timedOut) stopWaiting()
-        const reply = message.status === "delivered" ? this.replyOrFirstOffered(message) : null
+        const reply = ["delivered", "uncertain"].includes(message.status)
+          ? this.replyOrFirstOffered(message)
+          : null
         if (reply)
           return {
             message_id: id,
@@ -243,7 +366,7 @@ export class MessageStore {
       this.db
         .query<Message, [string]>(
           `SELECT messages.* FROM answers JOIN messages ON messages.message_id = answers.reply_id
-           WHERE answers.message_id = ?`,
+           WHERE answers.message_id = ? AND messages.status IN ('delivered', 'uncertain')`,
         )
         .get(message.message_id)
     const pinned = answer()

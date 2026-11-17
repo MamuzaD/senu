@@ -19,7 +19,7 @@
 - Browse Claude Code, Codex, and OpenCode threads, then jump to a live pane or resume a saved session
 - Search saved Claude and Codex threads and messages, including compressed Codex history
 - Print a saved thread within a character budget to hand its context to another agent
-- Connect agents through a stdio MCP server and send cross-provider messages
+- Connect agents through a stdio MCP server, send cross-provider messages, and launch new sessions
 - Check Claude and Codex usage limits and today's cost
 - Inspect agent detection rules and refresh [herdr](https://github.com/herdrdev/herdr)'s detection manifests
 
@@ -41,7 +41,19 @@ isn't needed; `senu threads` adds a picker across sessions, and `senu vision` wo
 to a tab needs Remote Control on in Rex Settings > Server > Client Info.
 
 Run `senu mcp install` to let your Claude and Codex agents search old threads, find running agents,
-and message each other, then restart running sessions.
+message each other, and launch new sessions in your tmux or Rex, then restart running sessions.
+
+`launch_agent` returns a `message_id` for `wait_for_reply`. The child gets that ID and the parent's
+reply address in its first prompt. Readiness means the session can receive messages; completion
+requires the child's reply.
+
+Codex launches use the profile's shared daemon and keep native terminal titles. When the daemon is
+unavailable, a Codex launched by Claude runs its own server instead. Codex-to-Codex launches support
+Codex's built-in read-only, workspace, and full-access policies and, below full access, require the
+caller's working directory. Custom restrictions and policies
+Senu cannot preserve are rejected before a terminal opens. Messages to daemon sessions arrive as
+tool output; embedded sessions keep Codex's native queue. An uncertain delivery includes its
+message ID so you can wait for a reply without resending.
 
 Configuration lives at `~/.config/senu/config.toml`; see [`examples/config.toml`](examples/config.toml).
 Run `senu config` to see its path and effective settings, or `senu config --defaults` to print the default options as TOML.

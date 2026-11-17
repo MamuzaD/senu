@@ -1,7 +1,8 @@
 import { listPanes, SEP, tmux } from "~/detect/panes.ts"
 
+import type { Launch } from "../resume.ts"
 import { runningThreads } from "../running.ts"
-import { Collector, type AgentRow } from "./collect.ts"
+import { Collector, screenTail, type AgentRow } from "./collect.ts"
 import { raiseGhosttyTab } from "./ghostty.ts"
 import type { Mux } from "./mux.ts"
 
@@ -119,4 +120,64 @@ export const tmuxMux: Mux = {
     const { ok } = await tmux("new-window", "-c", launch.cwd, ...env, "--", ...launch.argv)
     return ok ? null : "tmux could not open a window"
   },
+
+  async spawn(launch, near) {
+    const { ok, out } = await tmux(...spawnArgs(near.session))
+    const [paneId, location] = out.trim().split(SEP)
+    if (!ok || !paneId || !location) return "tmux could not open a window"
+    if ((await tmux(...respawnArgs(paneId, launch))).ok) return { paneId, location }
+    await tmux("kill-pane", "-t", paneId)
+    return "tmux could not start the agent"
+  },
+
+  // A dead pane's screen moves into its history
+  screen: async (paneId) =>
+    screenTail((await tmux("capture-pane", "-p", "-S", "-", "-t", paneId)).out),
+
+  // A pane that's gone was closed, so its agent is gone too
+  exited: async (paneId) => {
+    const { ok, out } = await tmux("display-message", "-p", "-t", paneId, "#{pane_dead}")
+    return !ok || out.trim() === "1"
+  },
+}
+
+/** tmux ends a command at an argument ending in ";", unless it's escaped. */
+export const literal = (arg: string) => (arg.endsWith(";") ? `${arg.slice(0, -1)}\\;` : arg)
+
+/** A detached window at the end of `session` holding a placeholder, printing its pane and
+ * location. */
+export const spawnArgs = (session: string) => [
+  "new-window",
+  "-d",
+  "-P",
+  "-F",
+  ["#{pane_id}", "#{session_name}:#{window_index}"].join(SEP),
+  "-t",
+  `${session}:`,
+  "--",
+  "cat",
+]
+
+/** Keeps the pane once its command exits, then starts it, so an agent that quits at once leaves
+ * its screen behind. Setting the option after new-window could miss a fast exit. */
+export function respawnArgs(paneId: string, launch: Launch): string[] {
+  const env = Object.entries(launch.env).flatMap(([k, v]) => ["-e", literal(`${k}=${v}`)])
+  return [
+    "set-option",
+    "-p",
+    "-t",
+    paneId,
+    "remain-on-exit",
+    "on",
+    ";",
+    "respawn-pane",
+    "-k",
+    "-t",
+    paneId,
+    "-c",
+    literal(launch.cwd),
+    ...env,
+    "--",
+    ...launch.argv.map(literal),
+  ]
 }
