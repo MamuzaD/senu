@@ -13,7 +13,8 @@ import type { Mux, Spawned } from "./mux.ts"
 export const inRex = () => !process.env.TMUX && !!process.env.REX_BLOCK
 
 // Popups don't get a login shell's PATH
-const rex = () => join(process.env.REX_BIN_DIR ?? "", "rex")
+export const rexBin = () => join(process.env.REX_BIN_DIR ?? "", "rex")
+const rex = rexBin
 
 type Host = string | null
 

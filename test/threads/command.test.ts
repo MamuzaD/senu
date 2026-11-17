@@ -284,7 +284,13 @@ describe("senu threads", () => {
 
   const cli = join(import.meta.dir, "..", "..", "src", "cli.ts")
   const { TMUX: _, REX_BLOCK: _rex, ...inherited } = process.env
-  const env = { ...inherited, XDG_CONFIG_HOME: join(dir, "config"), TMUX_TMPDIR: dir }
+  // No rex binary in dir, so the live Rex server on this machine stays out of it
+  const env = {
+    ...inherited,
+    XDG_CONFIG_HOME: join(dir, "config"),
+    TMUX_TMPDIR: dir,
+    REX_BIN_DIR: dir,
+  }
   const senu = (...args: string[]) => {
     const run = Bun.spawnSync([process.execPath, cli, "threads", ...args], { env, cwd: dir })
     return { code: run.exitCode, out: run.stdout.toString(), err: run.stderr.toString() }

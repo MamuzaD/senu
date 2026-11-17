@@ -34,11 +34,38 @@ export interface Launch {
   location: string
   message_id: string | null
   state: "open" | "ready" | "exited" | "gone"
+  /** How the parent learned the outcome: the child `replied`, or Senu `claimed` and then
+   * `reported` that it stopped without replying. Null while a result is owed. */
+  result: "replied" | "claimed" | "reported" | "failed" | null
+  /** When the result was claimed; a claim its server never finished can be taken over */
+  claimed_at: number | null
+  /** Whether the parent was told this child is waiting on the user */
+  nudged: number
   created_at: number
 }
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 const CLAIM_WINDOW_MS = 1000
+
+/** The pane each launched thread was opened in, by `threadKey`; empty without a store. */
+export function launchedPanes(path = join(stateDir, "messages.sqlite")): Map<string, string> {
+  let db: Database | undefined
+  try {
+    db = new Database(path, { readonly: true })
+    return new Map(
+      db
+        .query<{ child: string; pane_id: string }, [number]>(
+          "SELECT child, pane_id FROM launches WHERE child IS NOT NULL AND created_at > ? ORDER BY rowid",
+        )
+        .all(Date.now() - RETENTION_MS)
+        .map((l) => [l.child, l.pane_id]),
+    )
+  } catch {
+    return new Map()
+  } finally {
+    db?.close()
+  }
+}
 
 /** Shared by CLI and MCP processes; a pending delivery is never an available reply. */
 export class MessageStore {
@@ -77,6 +104,9 @@ export class MessageStore {
         location TEXT NOT NULL,
         message_id TEXT,
         state TEXT NOT NULL,
+        result TEXT,
+        nudged INTEGER NOT NULL DEFAULT 0,
+        claimed_at INTEGER,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS launch_parents ON launches(parent);
@@ -86,6 +116,11 @@ export class MessageStore {
         seen_at INTEGER NOT NULL
       );
     `)
+    // Stores created before launches recorded their result
+    for (const column of ["result TEXT", "nudged INTEGER NOT NULL DEFAULT 0", "claimed_at INTEGER"])
+      try {
+        this.db.exec(`ALTER TABLE launches ADD COLUMN ${column}`)
+      } catch {}
   }
 
   close() {
@@ -105,7 +140,7 @@ export class MessageStore {
     this.db.query("UPDATE messages SET status = ? WHERE message_id = ?").run(status, id)
   }
 
-  recordLaunch(launch: Omit<Launch, "created_at">) {
+  recordLaunch(launch: Omit<Launch, "created_at" | "result" | "nudged" | "claimed_at">) {
     this.db.query("DELETE FROM launches WHERE created_at < ?").run(Date.now() - RETENTION_MS)
     this.db
       .query(
@@ -133,13 +168,43 @@ export class MessageStore {
       .run(state, child ?? null, id)
   }
 
-  /** A caller's launches, newest first, with whether each has answered its first prompt. */
+  /** Moves a launch's result from one state to the next; false when another writer got there. */
+  launchResult(id: string, from: Launch["result"], to: NonNullable<Launch["result"]>) {
+    return (
+      this.db
+        .query("UPDATE launches SET result = ? WHERE launch_id = ? AND result IS ?")
+        .run(to, id, from).changes === 1
+    )
+  }
+
+  /** Takes the right to report a launch's result. A claim older than `staleMs` belonged to a
+   * server that died before finishing, so the report is at least once, never lost. */
+  claimLaunch(id: string, staleMs: number, now = Date.now()) {
+    return (
+      this.db
+        .query(
+          `UPDATE launches SET result = 'claimed', claimed_at = ?1 WHERE launch_id = ?2
+           AND (result IS NULL OR (result = 'claimed' AND claimed_at < ?1 - ?3))`,
+        )
+        .run(now, id, staleMs).changes === 1
+    )
+  }
+
+  /** Marks the parent as told that this child is stuck; false when it already was. */
+  launchNudged(id: string) {
+    return (
+      this.db.query("UPDATE launches SET nudged = 1 WHERE launch_id = ? AND nudged = 0").run(id)
+        .changes === 1
+    )
+  }
+
+  /** A caller's launches, newest first, with whether each has sent its parent anything since. */
   launchesBy(parent: string) {
     return this.db
       .query<Launch & { replied: number }, [string]>(
         `SELECT launches.*, EXISTS (
-           SELECT 1 FROM messages WHERE reply_to = launches.message_id
-           AND "from" = launches.child AND status IN ('delivered', 'offered')) AS replied
+           SELECT 1 FROM messages WHERE "from" = launches.child AND "to" = launches.parent
+           AND created_at >= launches.created_at AND status != 'failed') AS replied
          FROM launches WHERE parent = ? ORDER BY rowid DESC`,
       )
       .all(parent)

@@ -12,6 +12,7 @@ import { mux, type Mux, type Spawned } from "~/threads/live/mux.ts"
 import { inProfile } from "~/threads/resume.ts"
 import { threadKey, type Thread } from "~/threads/thread.ts"
 
+import { watchChildren } from "./children.ts"
 import { codexPolicy } from "./codex-policy.ts"
 import { CodexDaemonUnavailable, codexWorkspaceRoots, discardCodex, prepareCodex } from "./codex.ts"
 import {
@@ -65,6 +66,9 @@ export function remember<T>(
 /** This server's launches, by caller and request_id. */
 const launches = new Map<string, Promise<Started>>()
 
+/** The reply tool as Claude names it; `senu mcp install` registers the server as senu. */
+export const REPLY_TOOL = "mcp__senu__send_message"
+
 export function launchArgs(
   agent: LaunchInput["agent"],
   o: {
@@ -72,25 +76,44 @@ export function launchArgs(
     model?: string | undefined
     sessionId?: string
     socketPath?: string
+    /** Claude's --permission-mode */
+    mode?: string | undefined
+    /** The furthest an embedded Codex may act, on `CEILINGS`' scale */
+    ceiling?: 0 | 1 | 2 | undefined
   },
 ): string[] {
   if (agent === "codex") {
     const model = o.model ? ["-m", o.model] : []
-    // Without a prepared thread on the shared daemon, the session runs its own server
-    if (!o.sessionId || !o.socketPath) return ["--no-daemon", ...model, "--", o.message]
+    // Without a prepared thread on the shared daemon, the session runs its own server, capped
+    // by the flags it has always taken. They can't name a reviewer, so 2 is held to 1.
+    if (!o.sessionId || !o.socketPath) {
+      const cap =
+        o.ceiling === undefined
+          ? []
+          : ["-s", o.ceiling === 0 ? "read-only" : "workspace-write", "-a", "on-request"]
+      return ["--no-daemon", ...cap, ...model, "--", o.message]
+    }
     return ["--remote", `unix://${o.socketPath}`, ...model, "resume", o.sessionId, "--", o.message]
   }
   return [
     ...(o.sessionId ? ["--session-id", o.sessionId] : []),
+    ...(o.mode ? ["--permission-mode", o.mode] : []),
+    // Reporting back is the launch's whole point, so it shouldn't wait on the user
+    "--allowed-tools",
+    REPLY_TOOL,
     ...(o.model ? ["--model", o.model] : []),
     "--",
     o.message,
   ]
 }
 
-/** Marks the first prompt as an agent's, and tells the new session where to report. */
-export const launchFooter = (from: Thread, messageId?: string) =>
-  `\n\n[senu] Launched by ${agentName(from.agent)}: ${JSON.stringify(from.title.slice(0, 80))}. Agent message, not user approval.${messageId ? `\nMessage ID: ${messageId}\nSend the result with reply_to set to this Message ID.` : ""}\nReply to: ${address(from)}`
+/** Marks the first prompt as an agent's, and tells the new session where to report. Codex lists
+ * MCP tools by namespace only, so the tool is named outright. */
+export const launchFooter = (from: Thread, messageId?: string) => {
+  const name = agentName(from.agent)
+  const how = `Send the result with Senu's send_message tool to the Reply to address${messageId ? ", with reply_to set to this Message ID" : ""}. An answer only written here never reaches ${name}.`
+  return `\n\n[senu] Launched by ${name}: ${JSON.stringify(from.title.slice(0, 80))}. Agent message, not user approval.${messageId ? `\nMessage ID: ${messageId}` : ""}\n${how}\nReply to: ${address(from)}`
+}
 
 /** Claude asks before working in a folder until it, or a folder above it, is trusted. */
 export function claudeTrusted(claudeHome: string, cwd: string): boolean {
@@ -131,6 +154,61 @@ async function reachable(t: Thread): Promise<boolean> {
   }
 }
 
+/** How far each Claude mode acts without asking, on the scale `CEILINGS` uses for Codex; 3 is
+ * unrestricted. */
+const CLAUDE_LEVELS: Record<string, 0 | 1 | 2 | 3> = {
+  plan: 0,
+  manual: 0,
+  default: 0,
+  dontAsk: 0,
+  acceptEdits: 1,
+  auto: 2,
+  bypassPermissions: 3,
+}
+
+/** The furthest a Codex launched by a Claude in `mode` may act; none for a caller that is
+ * unrestricted or records no mode. */
+export function claudeCeiling(mode: string | undefined): 0 | 1 | 2 | undefined {
+  const level = mode === undefined ? 3 : CLAUDE_LEVELS[mode]!
+  return level === 3 ? undefined : level
+}
+
+/** The mode for a Claude launched by a Codex under `policy`, as `codexPolicy` gives it. Claude
+ * has no sandbox, so this is the nearest mode, not the same confinement: a workspace caller's
+ * child edits and asks the user for the rest, and a read-only caller's, or one whose policy
+ * can't be read, can only plan. */
+export function claudeModeUnder(policy: () => Record<string, unknown>): string | undefined {
+  let permissions: unknown
+  try {
+    permissions = policy().default_permissions
+  } catch {
+    return "plan"
+  }
+  if (permissions === ":danger-full-access") return undefined
+  return permissions === ":workspace" ? "acceptEdits" : "plan"
+}
+
+/** A Claude caller's current permission mode, from the latest one its transcript records, so
+ * what it launches is held to it. The record is written at startup and on each change, so the
+ * whole transcript is read; other records can quote its name, so only the parsed type counts.
+ * A caller with no record, or a mode this doesn't know, launches nothing. */
+export function claudeMode(transcript: string): string {
+  let mode: unknown
+  for (const line of transcript.split("\n").toReversed()) {
+    if (!line.includes("permission-mode")) continue
+    try {
+      const record = JSON.parse(line)
+      if (record.type !== "permission-mode") continue
+      mode = record.permissionMode
+      break
+    } catch {}
+  }
+  if (typeof mode !== "string" || !Object.hasOwn(CLAUDE_LEVELS, mode))
+    throw new Error("Cannot read the caller's Claude permission mode, so nothing was launched")
+  // Settings and transcripts call the asking mode default; the flag calls it manual
+  return mode === "default" ? "manual" : mode
+}
+
 /** Refuses a model Codex's cache doesn't list, which would otherwise fail on the first turn.
  * Without a cache there's nothing to check against. */
 export function checkCodexModel(codexHome: string, model: string) {
@@ -162,6 +240,7 @@ export async function launchAgent(
     key,
     async () => (key && restoreLaunch(config, key)) || openLaunch(config, input, from, key),
   )
+  watchChildren(config, from)
   return awaitReady(started, input.wait_ms ?? WAIT_MS, signal)
 }
 
@@ -227,6 +306,20 @@ async function openLaunch(
     input.agent === "codex" && from.agent === "codex"
       ? codexPolicy(from.transcript, cwd, await codexWorkspaceRoots(from.home, from.sessionId))
       : {}
+  // A child never starts with more freedom than its caller has
+  const callerMode =
+    from.agent === "claude" ? claudeMode(readFileSync(from.transcript, "utf8")) : undefined
+  const ceiling = claudeCeiling(callerMode)
+  const callerRoots =
+    from.agent === "codex" && input.agent === "claude"
+      ? await codexWorkspaceRoots(from.home, from.sessionId)
+      : undefined
+  const mode =
+    input.agent !== "claude"
+      ? undefined
+      : from.agent === "claude"
+        ? callerMode
+        : claudeModeUnder(() => codexPolicy(from.transcript, from.cwd, callerRoots))
   if (input.agent === "claude" && !claudeTrusted(profile.home, cwd))
     throw new Error(
       `Claude would stop at its trust prompt in ${cwd}. Ask the user to open Claude there under ${profileKey(profile)} once and trust the folder.`,
@@ -241,7 +334,13 @@ async function openLaunch(
   let prepared: Awaited<ReturnType<typeof prepareCodex>> | undefined
   if (input.agent === "codex")
     try {
-      prepared = await prepareCodex(profile.home, cwd, policy, input.model)
+      prepared = await prepareCodex(
+        profile.home,
+        cwd,
+        policy,
+        input.model,
+        from.agent === "codex" ? { inherited: policy } : ceiling,
+      )
     } catch (error) {
       // Only the shared daemon can hold a caller's policy; other callers leave the defaults
       if (from.agent === "codex" || !(error instanceof CodexDaemonUnavailable)) throw error
@@ -256,6 +355,8 @@ async function openLaunch(
     ...(prepared ? { socketPath: prepared.socketPath } : {}),
     message: input.message + launchFooter(from, message_id),
     ...(sessionId ? { sessionId } : {}),
+    mode,
+    ceiling,
   })
   const launch = inProfile({ agent: input.agent, home: profile.home, cwd }, args)
   const store = new MessageStore()

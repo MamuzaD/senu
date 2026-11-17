@@ -67,7 +67,7 @@ describe("daemon title matching", () => {
   })
 
   test("rejects ambiguous boundaries when project names contain separators", () => {
-    const a = { key: "codex-work:a", cwd: "/work/frontend | work", titles: ["Review"] }
+    const a = { ...thread, cwd: "/work/frontend | work", titles: ["Review"] }
     const b = { ...a, key: "codex-work:b", titles: ["Review | frontend"] }
     const shown = { ...pane, cwd: a.cwd, oscTitle: "⠧ Review | frontend | work" }
     expect(addCodexTitles(new Map(), [a], [shown])).toEqual(new Map([[a.key, "%1"]]))
@@ -136,7 +136,13 @@ test("runningThreads resolves daemon clients through the full discovery path", a
         profile,
         new Set(["codex-work:a", "codex-work:sub", "codex-work:archived", "codex-other:b"]),
       ),
-    ).toEqual([{ key: thread.key, cwd: "/work", titles: ["Original\nprompt", "Review frontend"] }])
+    ).toEqual([
+      {
+        key: thread.key,
+        cwd: "/work",
+        titles: ["Original\nprompt", "Review frontend"],
+      },
+    ])
     const locks = ["a", "b", "sub", "archived"]
       .map((id) => "n" + join(home, "thread-writer-locks", id + ".lock"))
       .join("\n")
@@ -192,4 +198,51 @@ test("runningThreads resolves daemon clients through the full discovery path", a
     await Promise.all([server.exited, client.exited, client2.exited])
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+describe("launched threads", () => {
+  const twin = { ...thread, key: "codex-work:b" }
+  const second = { ...pane, id: "%2" }
+
+  test("the pane Senu opened settles threads that share a title", () => {
+    expect(addCodexTitles(new Map(), [thread, twin], [pane, second]).size).toBe(0)
+    const launched = new Map([
+      [thread.key, "%1"],
+      [twin.key, "%2"],
+    ])
+    expect(addCodexTitles(new Map(), [thread, twin], [pane, second], launched)).toEqual(launched)
+    // One launched twin leaves the other to the only pane left
+    expect(
+      addCodexTitles(new Map(), [thread, twin], [pane, second], new Map([[thread.key, "%1"]])),
+    ).toEqual(launched)
+  })
+
+  test("an approval notice is matched on the thread name Codex keeps behind it", () => {
+    const named = { ...pane, oscTitle: "[ . ] Action Required | Review frontend | work" }
+    const launched = new Map([[thread.key, "%1"]])
+    expect(addCodexTitles(new Map(), [thread], [named])).toEqual(launched)
+    expect(
+      addCodexTitles(new Map(), [thread, twin], [named, second], launched).get(thread.key),
+    ).toBe("%1")
+    // After /new the notice names another conversation, and a bare one names none
+    const other = { ...named, oscTitle: "[ . ] Action Required | Something new | work" }
+    expect(addCodexTitles(new Map(), [thread], [other], launched).size).toBe(0)
+    const bare = { ...pane, oscTitle: "Action Required" }
+    expect(addCodexTitles(new Map(), [thread], [bare], launched).size).toBe(0)
+    expect(addCodexTitles(new Map(), [thread], [{ ...named, cwd: "/other" }], launched).size).toBe(
+      0,
+    )
+  })
+
+  test("a pane that moved on to another conversation no longer holds the launched thread", () => {
+    const moved = { ...pane, oscTitle: "Something new | work" }
+    const launched = new Map([[thread.key, "%1"]])
+    expect(addCodexTitles(new Map(), [thread], [moved], launched).size).toBe(0)
+    expect(addCodexTitles(new Map(), [thread], [pane], new Map([[thread.key, "%9"]]))).toEqual(
+      new Map([[thread.key, "%1"]]),
+    )
+    expect(
+      addCodexTitles(new Map([["other", "%1"]]), [thread], [pane], launched).has(thread.key),
+    ).toBe(false)
+  })
 })

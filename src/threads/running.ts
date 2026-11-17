@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path"
 
 import type { Profile } from "~/config.ts"
 import { agentFromProcess, processArgv, run, type Pane } from "~/detect/panes.ts"
+import { launchedPanes } from "~/mcp/store.ts"
 import { profileKey } from "~/usage/cache.ts"
 
 import { codexThreadIdentities, type CodexThreadIdentity } from "./codex.ts"
@@ -196,32 +197,46 @@ function terminalThreadTitles(title: string): string[] {
 
 type TitledPane = Pick<Pane, "id" | "oscTitle" | "cwd" | "session">
 
-/** Only accept a title/cwd match unique across both open threads and client panes. */
+/** Only accept a title/cwd match unique across both open threads and client panes. `launched`
+ * names the pane Senu opened each of its own threads in; there the title only has to still
+ * agree, since a TUI that moved on with /new shows another, so threads that share a title stay
+ * reachable. An approval notice keeps the thread's name behind it and is matched on that; a
+ * bare notice names nothing, so its pane is left unplaced. */
 export function addCodexTitles(
   live: Map<string, string>,
   threads: CodexThreadIdentity[],
   panes: TitledPane[],
+  launched: ReadonlyMap<string, string> = new Map(),
 ): Map<string, string> {
   const identities = threads.map((t) => ({
     key: t.key,
     cwd: t.cwd,
     titles: new Set(t.titles.flatMap(terminalThreadTitles)),
   }))
-  const candidates = panes.map((pane) => {
-    const blocked = /^(?:● )?(?:\[ [!.] \] )?Action Required(?: \||$)/i.test(pane.oscTitle)
-    return {
-      pane: pane.id,
-      threads: blocked
-        ? []
-        : identities.filter(
-            (t) =>
-              t.cwd === pane.cwd &&
-              [...t.titles].some((title) => pane.oscTitle.startsWith(title + " ")),
-          ),
-    }
+  const all = panes.map((pane) => {
+    const notice = /^(?:● )?(?:\[ [!.] \] )?Action Required(?: \| (.*))?$/i.exec(pane.oscTitle)
+    const shown = notice ? notice[1] : pane.oscTitle
+    const named = (text: string) =>
+      identities.filter(
+        (t) => t.cwd === pane.cwd && [...t.titles].some((title) => text.startsWith(title + " ")),
+      )
+    // A thread can be named like the notice itself, and then the title reads both ways
+    const unclear = !!notice && named(pane.oscTitle).length > 0
+    return { pane: pane.id, threads: shown && !unclear ? named(shown) : [] }
   })
   const matched = new Map(live)
   const occupied = new Set(live.values())
+  for (const [key, pane] of launched) {
+    const at = all.find((c) => c.pane === pane)
+    if (!at || matched.has(key) || occupied.has(pane)) continue
+    if (at.threads.some((t) => t.key === key)) {
+      matched.set(key, pane)
+      occupied.add(pane)
+    }
+  }
+  const candidates = all
+    .filter((c) => !occupied.has(c.pane))
+    .map((c) => ({ pane: c.pane, threads: c.threads.filter((t) => !matched.has(t.key)) }))
   for (const { pane, threads: matches } of candidates) {
     const thread = matches.length === 1 ? matches[0] : undefined
     if (!thread || matched.has(thread.key) || occupied.has(pane)) continue
@@ -288,7 +303,12 @@ export async function runningThreads(
           }
         })
       : []
-  const paneByThread = addCodexTitles(live, identities, titled)
+  const paneByThread = addCodexTitles(
+    live,
+    identities,
+    titled,
+    identities.length ? launchedPanes() : undefined,
+  )
   return { paneByThread, offPane: offPanes(holders, procs, paneByThread) }
 }
 

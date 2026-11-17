@@ -187,6 +187,15 @@ export const sendLimiter = (now = Date.now) =>
   )
 const takeSend = sendLimiter()
 
+/** Hands `content` to a running session and says how it was taken. */
+export async function deliver(target: Thread, content: string): Promise<string> {
+  if (target.agent === "claude") {
+    await deliverClaude(claudeSocket(target), content, target.sessionId)
+    return "handed to Claude Code"
+  }
+  return deliverCodex(target, content)
+}
+
 export async function sendMessage(
   config: Config,
   to: string,
@@ -225,14 +234,7 @@ export async function sendMessage(
       address(target),
       text,
       replyTo,
-      async (id) => {
-        const content = messageText(from, text, id, replyTo)
-        if (target.agent === "claude") {
-          await deliverClaude(claudeSocket(target), content, target.sessionId)
-          return "handed to Claude Code"
-        }
-        return deliverCodex(target, content)
-      },
+      (id) => deliver(target, messageText(from, text, id, replyTo)),
       { waitMs },
     )
     if (waitMs === undefined) return sent

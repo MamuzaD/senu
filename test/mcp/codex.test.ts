@@ -2,7 +2,17 @@ import { afterEach, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-import { CodexClient, codexSocket, deliverCodex } from "~/mcp/codex.ts"
+import {
+  CEILINGS,
+  CodexClient,
+  codexSocket,
+  deliverCodex,
+  inheritedApplied,
+  policyLevel,
+  prepareCodex,
+  threadLevel,
+  underCeiling,
+} from "~/mcp/codex.ts"
 import { DeliveryUncertainError } from "~/mcp/delivery.ts"
 
 import { cleanup, setup } from "../chats.ts"
@@ -122,4 +132,158 @@ test("an embedded target keeps native queue delivery in its own profile", async 
     args: ["queue", "--thread", "target", "--message", "hello"],
     home: root,
   })
+})
+
+test("a started thread's permissions are ranked, and anything unreadable is unrestricted", () => {
+  const started = (sandbox: string, approvalPolicy: unknown, approvalsReviewer = "user") => ({
+    approvalPolicy,
+    approvalsReviewer,
+    sandbox: { type: sandbox },
+  })
+  expect(threadLevel(started("readOnly", "never"))).toBe(0)
+  expect(threadLevel(started("readOnly", "on-request"))).toBe(0)
+  // A reviewer, not the user, would approve a read-only thread's escalations
+  expect(threadLevel(started("readOnly", "on-request", "auto_review"))).toBe(2)
+  expect(threadLevel(started("readOnly", { granular: {} }, "auto_review"))).toBe(2)
+  expect(threadLevel(started("readOnly", "never", "auto_review"))).toBe(0)
+  expect(threadLevel(started("workspaceWrite", "on-request"))).toBe(1)
+  expect(threadLevel(started("workspaceWrite", "on-request", "auto_review"))).toBe(2)
+  // Nobody reviews what a workspace that never asks runs
+  expect(threadLevel(started("workspaceWrite", "never"))).toBe(3)
+  expect(threadLevel(started("workspaceWrite", { granular: {} }))).toBe(3)
+  expect(threadLevel(started("workspaceWrite", "untrusted"))).toBe(1)
+  const open = { ...started("workspaceWrite", "on-request"), sandbox: { type: "workspaceWrite" } }
+  expect(threadLevel({ ...open, sandbox: { ...open.sandbox, networkAccess: true } })).toBe(2)
+  expect(threadLevel({ ...open, sandbox: { ...open.sandbox, writableRoots: ["/"] } })).toBe(3)
+  expect(threadLevel({ ...open, sandbox: { ...open.sandbox, writableRoots: [] } })).toBe(1)
+  expect(threadLevel(started("dangerFullAccess", "on-request"))).toBe(3)
+  expect(threadLevel(started("externalSandbox", "on-request"))).toBe(3)
+  expect(threadLevel({})).toBe(3)
+  const applied = (level: 0 | 1 | 2, sandbox: string) => ({
+    ...started(sandbox, CEILINGS[level].approval_policy, CEILINGS[level].approvals_reviewer),
+    activePermissionProfile: { id: CEILINGS[level].default_permissions },
+  })
+  expect(underCeiling(applied(0, "readOnly"), 0)).toBe(true)
+  expect(underCeiling(applied(2, "workspaceWrite"), 2)).toBe(true)
+  // The right rank from the wrong settings is not what was asked for
+  expect(underCeiling(applied(0, "readOnly"), 1)).toBe(false)
+  expect(underCeiling(applied(1, "dangerFullAccess"), 1)).toBe(false)
+  expect(underCeiling(started("readOnly", "on-request"), 0)).toBe(false)
+  expect(CEILINGS.map((c) => c.default_permissions)).toEqual([
+    ":read-only",
+    ":workspace",
+    ":workspace",
+  ])
+})
+
+test("a Codex caller ranks as a thread started under its settings would", () => {
+  const policy = (
+    default_permissions: string,
+    approval_policy: string,
+    approvals_reviewer = "user",
+  ) => policyLevel({ default_permissions, approval_policy, approvals_reviewer })
+  expect(policy(":danger-full-access", "never")).toBe(3)
+  expect(policy(":read-only", "on-request")).toBe(0)
+  expect(policy(":read-only", "on-request", "auto_review")).toBe(2)
+  expect(policy(":workspace", "on-request")).toBe(1)
+  expect(policy(":workspace", "untrusted")).toBe(1)
+  expect(policy(":workspace", "on-request", "auto_review")).toBe(2)
+  expect(policy(":workspace", "never")).toBe(3)
+})
+
+test("a Codex caller's child thread with more access than the caller is discarded", async () => {
+  const id = "11111111-1111-4111-8111-111111111111"
+  const started = (type: string, approvalPolicy: string, profile = ":workspace") => ({
+    thread: { id },
+    approvalPolicy,
+    approvalsReviewer: "user",
+    activePermissionProfile: { id: profile },
+    sandbox: { type, networkAccess: false, writableRoots: [] },
+  })
+  let thread = started("workspaceWrite", "never")
+  const f = fixture((method) => (method === "thread/start" ? thread : {}))
+  const binary = join(f.root, "codex-daemon")
+  writeFileSync(
+    binary,
+    `#!${process.execPath}\nconsole.log(JSON.stringify({ appServerVersion: "0.172.0" }))`,
+  )
+  chmodSync(binary, 0o755)
+  const policy = {
+    default_permissions: ":workspace",
+    approval_policy: "on-request",
+    approvals_reviewer: "user",
+  }
+  const inherited = { inherited: policy }
+  try {
+    const refused = await prepareCodex(f.root, "/w", policy, undefined, inherited, binary).catch(
+      (e: unknown) => e,
+    )
+    expect(String(refused)).toContain("more access than the caller has")
+    expect(f.requests.map((r) => r.method)).toEqual([
+      "initialize",
+      "thread/start",
+      "thread/archive",
+    ])
+    // Never swapped for a ceiling of Senu's own
+    expect(f.requests.filter((r) => r.method === "thread/start")).toHaveLength(1)
+    thread = started("workspaceWrite", "on-request")
+    expect(await prepareCodex(f.root, "/w", policy, undefined, inherited, binary)).toMatchObject({
+      sessionId: id,
+    })
+  } finally {
+    await f.close()
+  }
+})
+
+test("a Codex caller's child must get exactly the caller's settings, not just their rank", () => {
+  const thread = (
+    type: string,
+    approvalPolicy: string,
+    profile: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    approvalPolicy,
+    approvalsReviewer: "user",
+    activePermissionProfile: { id: profile },
+    sandbox: { type, networkAccess: false, writableRoots: [], ...extra },
+  })
+  const policy = (default_permissions: string, approval_policy: string) => ({
+    default_permissions,
+    approval_policy,
+    approvals_reviewer: "user",
+  })
+  const never = policy(":workspace", "never")
+  expect(inheritedApplied(thread("workspaceWrite", "never", ":workspace"), never)).toBe(true)
+  // A workspace that never asks ranks with full access, so the rank alone would accept it
+  expect(inheritedApplied(thread("dangerFullAccess", "never", ":danger-full-access"), never)).toBe(
+    false,
+  )
+  expect(inheritedApplied(thread("dangerFullAccess", "never", ":workspace"), never)).toBe(false)
+  expect(
+    inheritedApplied(
+      thread("workspaceWrite", "never", ":workspace", { writableRoots: ["/"] }),
+      never,
+    ),
+  ).toBe(false)
+  expect(
+    inheritedApplied(
+      thread("workspaceWrite", "never", ":workspace", { networkAccess: true }),
+      never,
+    ),
+  ).toBe(false)
+  // Untrusted and on-request rank alike but aren't the same
+  const untrusted = policy(":workspace", "untrusted")
+  expect(inheritedApplied(thread("workspaceWrite", "on-request", ":workspace"), untrusted)).toBe(
+    false,
+  )
+  expect(inheritedApplied(thread("workspaceWrite", "untrusted", ":workspace"), untrusted)).toBe(
+    true,
+  )
+  const readOnly = policy(":read-only", "on-request")
+  expect(inheritedApplied(thread("readOnly", "on-request", ":read-only"), readOnly)).toBe(true)
+  expect(inheritedApplied(thread("workspaceWrite", "on-request", ":read-only"), readOnly)).toBe(
+    false,
+  )
+  expect(inheritedApplied({}, policy(":danger-full-access", "never"))).toBe(true)
+  expect(inheritedApplied({}, readOnly)).toBe(false)
 })

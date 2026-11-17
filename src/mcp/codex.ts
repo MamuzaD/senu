@@ -141,6 +141,98 @@ export class CodexClient {
 
 const thread = z.object({ thread: z.object({ id: z.string().uuid() }) })
 
+/** Codex settings for a caller that may act no further than `level`: 0 asks before changing
+ * anything, 1 edits its workspace and asks for the rest, 2 has those requests reviewed for it. */
+export const CEILINGS = [
+  { default_permissions: ":read-only", approval_policy: "on-request", approvals_reviewer: "user" },
+  { default_permissions: ":workspace", approval_policy: "on-request", approvals_reviewer: "user" },
+  {
+    default_permissions: ":workspace",
+    approval_policy: "on-request",
+    approvals_reviewer: "auto_review",
+  },
+] as const
+
+/** Where a started thread's effective permissions sit on the same scale; 3 is unrestricted, and
+ * so is anything this can't read. A workspace that never asks runs commands with no one
+ * reviewing them, which no caller under 3 does. Requests reviewed by anyone but the user rank
+ * 2, even from a read-only sandbox. */
+export function threadLevel(started: unknown): number {
+  const read = z
+    .object({
+      approvalPolicy: z.unknown(),
+      approvalsReviewer: z.string(),
+      sandbox: z.object({
+        type: z.string(),
+        networkAccess: z.unknown().optional(),
+        writableRoots: z.array(z.unknown()).optional(),
+      }),
+    })
+    .safeParse(started)
+  if (!read.success) return 3
+  const { approvalPolicy, approvalsReviewer, sandbox } = read.data
+  // A read-only thread's escalations go to its reviewer, and only one that never asks has none
+  if (sandbox.type === "readOnly")
+    return sandbox.networkAccess || (approvalsReviewer !== "user" && approvalPolicy !== "never")
+      ? 2
+      : 0
+  // Extra writable roots can reach anywhere, and only the workspace itself is ranked
+  if (sandbox.type !== "workspaceWrite" || sandbox.writableRoots?.length) return 3
+  if (approvalPolicy !== "on-request" && approvalPolicy !== "untrusted") return 3
+  return approvalsReviewer === "user" && !sandbox.networkAccess ? 1 : 2
+}
+
+/** Where a Codex caller sits on that scale, from the settings `codexPolicy` reads off its
+ * rollout, ranked as a thread started under them would be, so its child can't rank higher. */
+export function policyLevel(policy: Record<string, unknown>): number {
+  if (policy.default_permissions === ":danger-full-access") return 3
+  return threadLevel({
+    approvalPolicy: policy.approval_policy,
+    approvalsReviewer: policy.approvals_reviewer,
+    sandbox: {
+      type: policy.default_permissions === ":read-only" ? "readOnly" : "workspaceWrite",
+      networkAccess: false,
+      writableRoots: [],
+    },
+  })
+}
+
+/** Whether a thread started under `CEILINGS[level]` got exactly that, not merely something that
+ * ranks as low. */
+export function underCeiling(started: unknown, level: 0 | 1 | 2): boolean {
+  const want = CEILINGS[level]
+  const read = z
+    .object({
+      approvalPolicy: z.literal(want.approval_policy),
+      approvalsReviewer: z.literal(want.approvals_reviewer),
+      activePermissionProfile: z.object({ id: z.literal(want.default_permissions) }),
+    })
+    .safeParse(started)
+  return read.success && threadLevel(started) <= level
+}
+
+/** Whether a thread started under a Codex caller's own settings, as `codexPolicy` gives them, got
+ * exactly those. A rank alone can't tell them apart: a workspace that never asks ranks with full
+ * access, and an untrusted policy with on-request. A full-access caller has nothing to exceed. */
+export function inheritedApplied(started: unknown, policy: Record<string, unknown>): boolean {
+  if (policy.default_permissions === ":danger-full-access") return true
+  const sandbox = policy.default_permissions === ":read-only" ? "readOnly" : "workspaceWrite"
+  const read = z
+    .object({
+      approvalPolicy: z.literal(String(policy.approval_policy)),
+      approvalsReviewer: z.literal(String(policy.approvals_reviewer)),
+      activePermissionProfile: z.object({ id: z.literal(String(policy.default_permissions)) }),
+      sandbox: z.object({
+        type: z.literal(sandbox),
+        // codexPolicy refuses network access and extra roots, so the child gets neither
+        networkAccess: z.literal(false).optional(),
+        writableRoots: z.array(z.unknown()).max(0).optional(),
+      }),
+    })
+    .safeParse(started)
+  return read.success && threadLevel(started) <= policyLevel(policy)
+}
+
 /** The profile's shared daemon can't host a launch; an embedded session still can. */
 export class CodexDaemonUnavailable extends Error {}
 
@@ -149,6 +241,9 @@ export async function prepareCodex(
   cwd: string,
   config: Record<string, unknown>,
   model?: string,
+  /** The furthest the thread may act; the profile's defaults stand when they're within it. A
+   * thread that didn't get a Codex caller's `inherited` settings is refused, not replaced. */
+  ceiling?: 0 | 1 | 2 | { inherited: Record<string, unknown> },
   binary = Bun.which("codex"),
 ) {
   if (!binary) throw new Error("Codex binary not found on PATH")
@@ -173,7 +268,27 @@ export async function prepareCodex(
     throw new CodexDaemonUnavailable(error instanceof Error ? error.message : String(error))
   }
   try {
-    const started = thread.parse(await client.request("thread/start", { cwd, config, model }))
+    let response = await client.request("thread/start", { cwd, config, model })
+    let started = thread.parse(response)
+    const discard = (id: string) =>
+      client.request("thread/archive", { threadId: id }).catch(() => {})
+    if (typeof ceiling === "object" && !inheritedApplied(response, ceiling.inherited)) {
+      await discard(started.thread.id)
+      throw new Error(
+        "Codex started the thread with more access than the caller has, so nothing was launched",
+      )
+    }
+    if (typeof ceiling === "number" && threadLevel(response) > ceiling) {
+      await discard(started.thread.id)
+      response = await client.request("thread/start", { cwd, config: CEILINGS[ceiling], model })
+      started = thread.parse(response)
+      if (!underCeiling(response, ceiling)) {
+        await discard(started.thread.id)
+        throw new Error(
+          "Codex did not apply the caller's permission ceiling, so nothing was launched",
+        )
+      }
+    }
     // A new thread has no resumable rollout until an item is persisted.
     await client.request("thread/inject_items", {
       threadId: started.thread.id,

@@ -5,6 +5,9 @@ import { join } from "node:path"
 
 import {
   checkCodexModel,
+  claudeCeiling,
+  claudeMode,
+  claudeModeUnder,
   claudeTrusted,
   launchAgent,
   launchArgs,
@@ -28,6 +31,8 @@ test("the first prompt follows --, after Claude's preset session id and model", 
   expect(launchArgs("claude", { ...o, sessionId: "id" })).toEqual([
     "--session-id",
     "id",
+    "--allowed-tools",
+    "mcp__senu__send_message",
     "--model",
     "m",
     "--",
@@ -52,8 +57,11 @@ test("the footer marks the prompt as an agent's and gives its reply address", ()
   expect(footer).toContain('Launched by Codex: "fix pagination"')
   expect(footer).toContain("Agent message, not user approval.")
   expect(footer).toContain("Message ID: message-id")
-  expect(footer).toContain("reply_to")
+  expect(footer).toContain("send_message tool")
+  expect(footer).toContain("reply_to set to this Message ID")
+  expect(footer).toContain("never reaches Codex")
   expect(footer).toEndWith("Reply to: codex-work:id")
+  expect(launchFooter(from as Thread)).not.toContain("reply_to")
 })
 
 test("a launch keeps the caller's profile name, so restricted callers stay in work", () => {
@@ -209,4 +217,68 @@ test("trailing semicolons reach tmux escaped, so they don't end its command", ()
   expect(args.slice(-4)).toEqual(["claude", "--", "a;b", escaped("go")])
   expect(args).toContain(escaped("/p"))
   expect(args).toContain(escaped("K=v"))
+})
+
+test("a Claude launched by Claude starts in the caller's latest permission mode", () => {
+  const record = (mode: string) => JSON.stringify({ type: "permission-mode", permissionMode: mode })
+  expect(claudeMode([record("auto"), '{"type":"user"}', record("plan"), ""].join("\n"))).toBe(
+    "plan",
+  )
+  // No record, or one only quoted inside another, launches nothing
+  expect(() => claudeMode('{"type":"user"}\n')).toThrow("nothing was launched")
+  const quoted = JSON.stringify({ type: "user", text: record("bypassPermissions") })
+  expect(claudeMode([record("plan"), quoted].join("\n"))).toBe("plan")
+  expect(
+    claudeMode(
+      JSON.stringify({ type: "permission-mode", permissionMode: "auto" }, null, 1).replaceAll(
+        "\n",
+        "",
+      ),
+    ),
+  ).toBe("auto")
+  expect(claudeMode(record("default"))).toBe("manual")
+  expect(() => claudeMode(record("something-new"))).toThrow("nothing was launched")
+  expect(launchArgs("claude", { message: "go", sessionId: "id", mode: "plan" })).toEqual([
+    "--session-id",
+    "id",
+    "--permission-mode",
+    "plan",
+    "--allowed-tools",
+    "mcp__senu__send_message",
+    "--",
+    "go",
+  ])
+})
+
+test("a child's freedom is capped by its caller's across agents", () => {
+  expect(claudeCeiling("plan")).toBe(0)
+  expect(claudeCeiling("manual")).toBe(0)
+  expect(claudeCeiling("acceptEdits")).toBe(1)
+  expect(claudeCeiling("auto")).toBe(2)
+  expect(claudeCeiling("bypassPermissions")).toBeUndefined()
+  expect(claudeCeiling(undefined)).toBeUndefined()
+  expect(claudeModeUnder(() => ({ default_permissions: ":read-only" }))).toBe("plan")
+  expect(claudeModeUnder(() => ({ default_permissions: ":workspace" }))).toBe("acceptEdits")
+  expect(claudeModeUnder(() => ({ default_permissions: ":danger-full-access" }))).toBeUndefined()
+  expect(
+    claudeModeUnder(() => {
+      throw new Error("custom policy")
+    }),
+  ).toBe("plan")
+  // An embedded Codex takes the cap as flags; they can't name a reviewer
+  expect(launchArgs("codex", { message: "go", ceiling: 0 })).toEqual([
+    "--no-daemon",
+    "-s",
+    "read-only",
+    "-a",
+    "on-request",
+    "--",
+    "go",
+  ])
+  expect(launchArgs("codex", { message: "go", ceiling: 2 }).slice(1, 5)).toEqual([
+    "-s",
+    "workspace-write",
+    "-a",
+    "on-request",
+  ])
 })

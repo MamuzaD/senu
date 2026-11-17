@@ -441,6 +441,15 @@ test("a launch is found by its request key from another process and reports its 
     await b.send(child, parent, "done", message_id, async () => "submitted")
     expect(b.launchesBy(parent)[0]!.replied).toBe(1)
     expect(b.launchesBy(child)).toEqual([])
+    // Only one writer claims a result, and only from the state it saw
+    expect(b.claimLaunch(launch.launch_id, 60_000, 1000)).toBe(true)
+    expect(b.claimLaunch(launch.launch_id, 60_000, 2000)).toBe(false)
+    // A server that died mid-report loses its claim once it's stale
+    expect(b.claimLaunch(launch.launch_id, 60_000, 62_000)).toBe(true)
+    expect(b.launchResult(launch.launch_id, "claimed", "reported")).toBe(true)
+    expect(b.launchesBy(parent)[0]!.result).toBe("reported")
+    expect(b.launchNudged(launch.launch_id)).toBe(true)
+    expect(b.launchNudged(launch.launch_id)).toBe(false)
   } finally {
     b.close()
   }

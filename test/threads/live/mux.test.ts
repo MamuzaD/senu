@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 test("explicit tmux sockets override Rex detection, and clearing them restores Rex", async () => {
   const proc = Bun.spawn(
@@ -33,4 +36,34 @@ test("explicit tmux sockets override Rex detection, and clearing them restores R
   expect(err).toBe("")
   expect(code).toBe(0)
   expect(JSON.parse(out)).toEqual([true, true, true, true])
+})
+
+test("outside every terminal it goes by which multiplexer answers, tmux first", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "senu-mux-"))
+  try {
+    const pick = async (tmux: number, rex: number) => {
+      writeFileSync(join(dir, "tmux"), `#!/bin/sh\nexit ${tmux}\n`, { mode: 0o755 })
+      writeFileSync(join(dir, "rex"), `#!/bin/sh\nexit ${rex}\n`, { mode: 0o755 })
+      const { TMUX: _t, REX_BLOCK: _b, REX_SESSION: _s, ...env } = process.env
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          "--eval",
+          `import { mux } from "~/threads/live/mux.ts"; console.log(mux().name)`,
+        ],
+        {
+          cwd: new URL("../../../", import.meta.url).pathname,
+          env: { ...env, PATH: `${dir}:${env.PATH}`, REX_BIN_DIR: dir },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      return (await new Response(proc.stdout).text()).trim()
+    }
+    expect(await pick(1, 0)).toBe("rex")
+    expect(await pick(0, 0)).toBe("tmux")
+    expect(await pick(1, 1)).toBe("tmux")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

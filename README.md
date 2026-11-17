@@ -44,13 +44,24 @@ Run `senu mcp install` to let your Claude and Codex agents search old threads, f
 message each other, and launch new sessions in your tmux or Rex, then restart running sessions.
 
 `launch_agent` returns a `message_id` for `wait_for_reply`. The child gets that ID and the parent's
-reply address in its first prompt. Readiness means the session can receive messages; completion
-requires the child's reply.
+reply address in its first prompt. Readiness means the session can receive messages, not that its
+task is done. A child that exits or ends its turn without sending anything is reported to its
+parent with its last message, and a child left waiting on you for an approval is reported once.
+A retry with the same `request_id` finds its launch again, including after the MCP server restarts.
+
+A child is held to what its caller may do. A Claude launched by Claude starts in the caller's
+permission mode. A Codex launched by Claude keeps its profile's defaults only when they are within
+that mode; otherwise it is limited to read-only or workspace writes. A Claude launched by Codex
+edits and asks you for the rest under a workspace sandbox, and can only plan under a read-only
+one. Across agents this is the nearest built-in setting, not identical confinement: Claude has no
+sandbox, and a Claude profile's own allow rules still apply.
 
 Codex launches use the profile's shared daemon and keep native terminal titles. When the daemon is
 unavailable, a Codex launched by Claude runs its own server instead. Codex-to-Codex launches support
 Codex's built-in read-only, workspace, and full-access policies and, below full access, require the
-caller's working directory. Custom restrictions and policies
+caller's working directory. A Codex child starts under its
+caller's own settings, and a thread Codex starts with more access than the caller has is discarded.
+Custom restrictions and policies
 Senu cannot preserve are rejected before a terminal opens. Messages to daemon sessions arrive as
 tool output; embedded sessions keep Codex's native queue. An uncertain delivery includes its
 message ID so you can wait for a reply without resending.

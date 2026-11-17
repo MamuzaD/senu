@@ -8,6 +8,7 @@ import { searchThreads } from "~/search/search.ts"
 import { printHelp } from "~/ui/help.ts"
 
 import { version } from "../../package.json"
+import { resumeWatch } from "./children.ts"
 import { launchAgent } from "./launch.ts"
 import { announce, listAgents, sender, sendMessage } from "./send.ts"
 import { waitForReply } from "./wait.ts"
@@ -87,13 +88,14 @@ export function createServer(config: Config) {
     "list_agents",
     {
       description:
-        "List running Claude and Codex sessions in supported terminals within the caller's allowed profiles. mux and location show where each terminal is; location is display text. Copy to verbatim when sending a message. self marks the caller. senu is the Senu version a peer last served, when known; a peer on another version must restart to load this one. launched_by_you marks a session you started with launch_agent, with its message_id and whether it has replied to it. unreachable lists sessions running outside every pane, which cannot be messaged, and why.",
+        "List running Claude and Codex sessions in supported terminals within the caller's allowed profiles. mux and location show where each terminal is; location is display text. Copy to verbatim when sending a message. self marks the caller. senu is the Senu version a peer last served, when known; a peer on another version must restart to load this one. launched_by_you marks a session you started with launch_agent, with its message_id and whether it has sent you anything since. unreachable lists sessions running outside every pane, which cannot be messaged, and why.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
       const threadId = callerThreadId(extra)
       await announce(config, version, threadId).catch(() => {})
+      void resumeWatch(config, threadId).catch(() => {})
       return result(await listAgents(config, threadId))
     },
   )
@@ -126,7 +128,7 @@ export function createServer(config: Config) {
     "launch_agent",
     {
       description:
-        "Start a new Claude or Codex session in a background window of the caller's tmux or Rex session, with message as its first prompt. Starts a turn and spends usage on the new session's plan. It runs under the caller's profile name and, by default, the caller's working directory. The agent and terminal manage the window title. Without model it uses the CLI or profile default, not your model. It also gets that profile's default permissions, except that Codex-to-Codex launches preserve supported built-in caller policies and require the same cwd; custom restrictions are rejected before opening a pane; don't launch to get access you lack. Returns the to address and usually a message_id. Use wait_for_reply with that message_id to wait for the child's explicit result; without one, the result arrives as an ordinary message; ready only means the session can receive messages, not that its task finished. The first prompt gives your address and message ID for a correlated reply. ready false means the window opened but is not reachable yet, possibly stuck on a login or first-run prompt shown in screen; do not launch again. exited means the session quit before it could take messages; screen shows why. A call repeating an earlier request_id returns that launch, waiting again if it isn't ready, rather than opening another, including after this MCP server restarts. gone means the launched session stopped running. An error means nothing was opened.",
+        "Start a new Claude or Codex session in a background window of the caller's tmux or Rex session, with message as its first prompt. Starts a turn and spends usage on the new session's plan. It runs under the caller's profile name and, by default, the caller's working directory. The agent and terminal manage the window title. Without model it uses the CLI or profile default, not your model. It is held to what you may do: a Claude launched by Claude starts in your permission mode; a Claude launched by Codex gets the nearest mode, editing and asking the user for the rest under a workspace sandbox and planning only under a read-only one; a Codex launched by Claude keeps its profile's defaults only when they are within your mode, and is otherwise limited to read-only or workspace writes. Across agents this is the nearest built-in setting, not identical confinement; Codex-to-Codex launches preserve supported built-in caller policies and require the same cwd, and custom restrictions are rejected before opening a pane. Don't launch to get access you lack. Returns the to address and usually a message_id. Use wait_for_reply with that message_id to wait for the child's result; without one, the result arrives as an ordinary message. A child that exits or ends its turn without sending anything is reported to you with its last message, so don't poll it; ready only means the session can receive messages, not that its task finished. The first prompt gives your address and message ID for a correlated reply. ready false means the window opened but is not reachable yet, possibly stuck on a login or first-run prompt shown in screen; do not launch again. exited means the session quit before it could take messages; screen shows why. A call repeating an earlier request_id returns that launch, waiting again if it isn't ready, rather than opening another, including after this MCP server restarts. gone means the launched session stopped running. An error means nothing was opened.",
       inputSchema: {
         agent: z.enum(["claude", "codex"]),
         message: z.string().min(1),
@@ -196,6 +198,7 @@ export async function mcpCommand(args: string[], config: Config): Promise<number
     return 2
   }
   void announce(config, version).catch(() => {})
+  void resumeWatch(config).catch(() => {})
   await createServer(config).connect(new StdioServerTransport())
   return 0
 }
