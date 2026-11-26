@@ -43,13 +43,18 @@ to a tab needs Remote Control on in Rex Settings > Server > Client Info.
 Run `senu mcp install` to let your Claude and Codex agents search old threads, find running agents,
 message each other, and launch new sessions in your tmux or Rex, then restart running sessions.
 
-`launch_agent` returns a `message_id` for `wait_for_reply`. The child gets that ID and the parent's
-reply address in its first prompt. Readiness means the session can receive messages, not that its
-task is done. A child that exits or ends its turn without sending anything is reported to its
-parent with its last message, and a child left waiting on you for an approval is reported once.
+`launch_agent` usually returns a `message_id` for `wait_for_reply`; an embedded Codex launch, whose
+thread isn't known when it opens, returns none. A child gets only its task, and its final message
+when its turn ends is its result, delivered to the parent within seconds, or within about 30 seconds
+once the parent has asked for nothing new for 10 minutes. A
+launched child can leave out `to` to send its parent a progress note or a question; neither is its
+result. A question sent with `send_message` is answered the same way: by the final message of the
+turn it starts. Readiness means the session can receive messages, not that its task is done. A
+child left waiting on you for an approval is reported once.
 A retry with the same `request_id` finds its launch again, including after the MCP server restarts.
 
-A child is held to what its caller may do. A Claude launched by Claude starts in the caller's
+A child is held to what its caller may do. Unless the caller is unrestricted, a child's working
+directory must be inside one the caller works in. A Claude launched by Claude starts in the caller's
 permission mode. A Codex launched by Claude keeps its profile's defaults only when they are within
 that mode; otherwise it is limited to read-only or workspace writes. A Claude launched by Codex
 edits and asks you for the rest under a workspace sandbox, and can only plan under a read-only

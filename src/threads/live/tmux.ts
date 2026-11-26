@@ -134,11 +134,18 @@ export const tmuxMux: Mux = {
   screen: async (paneId) =>
     screenTail((await tmux("capture-pane", "-p", "-S", "-", "-t", paneId)).out),
 
-  // A pane that's gone was closed, so its agent is gone too
+  // A failed listing says nothing about the pane
   exited: async (paneId) => {
-    const { ok, out } = await tmux("display-message", "-p", "-t", paneId, "#{pane_dead}")
-    return !ok || out.trim() === "1"
+    const { ok, out } = await tmux("list-panes", "-a", "-F", `#{pane_id}${SEP}#{pane_dead}`)
+    return ok && paneExited(out, paneId)
   },
+}
+
+/** Whether a pane in a `list-panes` listing of ids and dead flags is dead, or gone: a pane that
+ * was closed took its agent with it. */
+export function paneExited(listing: string, paneId: string): boolean {
+  const row = listing.split("\n").find((line) => line.split(SEP)[0] === paneId)
+  return !row || row.split(SEP)[1] === "1"
 }
 
 /** tmux ends a command at an argument ending in ";", unless it's escaped. */

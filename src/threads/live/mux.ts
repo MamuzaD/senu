@@ -33,7 +33,8 @@ export interface Mux {
   spawn(launch: Launch, near: Live): Promise<Spawned | string>
   /** The pane's last screen lines, or "" when they can't be read. */
   screen(paneId: string): Promise<string>
-  /** Whether a spawned pane's command has exited, or the pane is gone. */
+  /** Whether a spawned pane's command has exited, or the pane is gone; false when that can't be
+   * told. */
   exited(paneId: string): Promise<boolean>
 }
 

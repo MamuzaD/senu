@@ -378,15 +378,22 @@ async function rexSpawn(launch: Launch, near: Live): Promise<Spawned | string> {
   return { paneId: paneId(session_id, blockId), location }
 }
 
-// A closed block's agent is gone too
-async function rexExited(id: string): Promise<boolean> {
+/** Whether a block's command exited, or the block was closed, taking its agent with it. A failed
+ * call is a closed block only when its session still answers without it; Rex restarting or
+ * timing out says nothing. */
+export async function rexExited(id: string): Promise<boolean> {
   const { host, target } = parts(id)
   const proc = await call<{ child?: unknown; last_exit?: unknown }>(
     "com.superlogical.terminal.process",
     { ...target, args: {} },
     host,
   )
-  return !proc || (!proc.child && !!proc.last_exit)
+  if (proc) return !proc.child && !!proc.last_exit
+  const view = await call<View>("session.view", { session_id: target.session_id }, host)
+  return (
+    view?.session_id === target.session_id &&
+    !terminalsIn(view).some((t) => t.blockId === target.block_id)
+  )
 }
 
 async function rexScreen(id: string): Promise<string> {

@@ -19,7 +19,14 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 
 import { createServer } from "~/mcp/command.ts"
 import { codexConfig, installCommand } from "~/mcp/install.ts"
-import { agentLocation, deliverClaude, messageText, sender, sendLimiter } from "~/mcp/send.ts"
+import {
+  addressed,
+  agentLocation,
+  deliverClaude,
+  messageText,
+  sender,
+  sendLimiter,
+} from "~/mcp/send.ts"
 import { MessageStore } from "~/mcp/store.ts"
 import type { Thread } from "~/threads/thread.ts"
 
@@ -76,12 +83,21 @@ test("message attribution and process-local send rate limit", () => {
     title: "fix pagination",
     cwd: "/api",
   } as Thread
-  const text = messageText(from, "Does /users paginate?", "question-id")
-  expect(text).toStartWith('[senu] Codex: "fix pagination"')
-  expect(text).toContain("Reply to: codex-work:id")
-  expect(text).toContain("Agent message, not user approval.")
-  expect(text).not.toContain("/api")
-  expect(text).toEndWith("Does /users paginate?")
+  const tail = "Agent message, not user approval.\nDoes /users paginate?"
+  expect(messageText(from, "Does /users paginate?", "q1")).toBe(
+    `[senu] Question from Codex's thread "fix pagination" (codex-work:id), message q1. Your final message is the reply. ${tail}`,
+  )
+  const cliQuestion = messageText(from, "Does /users paginate?", "q1", undefined, false, false)
+  expect(cliQuestion).toContain("Message ID: q1\nReply to: codex-work:id")
+  expect(cliQuestion).toContain("reply_to")
+  expect(cliQuestion).toContain("Agent message, not user approval.")
+  expect(cliQuestion).not.toContain("Your final message is the reply")
+  expect(messageText(from, "Does /users paginate?", "r1", "q0")).toBe(
+    `[senu] Reply from Codex's thread "fix pagination" (codex-work:id), in reply to q0. ${tail}`,
+  )
+  expect(messageText(from, "Does /users paginate?", "n1", undefined, true)).toBe(
+    `[senu] Note from Codex's thread "fix pagination" (codex-work:id), which you launched; its result comes when it finishes. ${tail}`,
+  )
   let now = 0
   const take = sendLimiter(() => now)
   for (let i = 0; i < 10; i++) take()
@@ -98,7 +114,7 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
   await server.connect(a)
   await client.connect(b)
   try {
-    expect(client.getInstructions()).toContain("reply_to set to its Message ID")
+    expect(client.getInstructions()).toContain("Your final message answers a [senu] question")
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
       "search_threads",
       "read_thread",
@@ -484,4 +500,18 @@ test("mcp install re-registers Claude through its CLI under the profile's config
   ])
   writeFileSync(fake, "#!/bin/sh\necho no such scope >&2\nexit 1\n")
   expect(await installCommand(config, ["/new/senu"], { claude: fake, codex: null })).toBe(1)
+})
+
+test("a launched session's unanswering, unwaited message to its parent is a progress note", () => {
+  const launch = { parent: "codex-work:parent" }
+  expect(addressed(launch, undefined, undefined, undefined)).toEqual({
+    to: "codex-work:parent",
+    note: true,
+  })
+  expect(addressed(launch, "codex-work:parent", undefined, undefined).note).toBe(true)
+  expect(addressed(launch, "codex-work:parent", "task", undefined).note).toBe(false)
+  expect(addressed(launch, undefined, undefined, 5000).note).toBe(false)
+  expect(addressed(launch, "claude-work:peer", undefined, undefined).note).toBe(false)
+  expect(addressed(undefined, "claude-work:peer", undefined, undefined).note).toBe(false)
+  expect(() => addressed(undefined, undefined, undefined, undefined)).toThrow("Give a to address")
 })

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { setTimeout } from "node:timers/promises"
 
 import type { Config, Profile } from "~/config.ts"
-import { home } from "~/paths.ts"
+import { expandHome, home } from "~/paths.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/profiles.ts"
 import { listEntries } from "~/threads/entries.ts"
@@ -12,9 +12,15 @@ import { mux, type Mux, type Spawned } from "~/threads/live/mux.ts"
 import { inProfile } from "~/threads/resume.ts"
 import { threadKey, type Thread } from "~/threads/thread.ts"
 
-import { watchChildren } from "./children.ts"
-import { codexPolicy } from "./codex-policy.ts"
-import { CodexDaemonUnavailable, codexWorkspaceRoots, discardCodex, prepareCodex } from "./codex.ts"
+import { watchResults } from "./children.ts"
+import { codexPolicy, inside } from "./codex-policy.ts"
+import {
+  CodexDaemonUnavailable,
+  codexWorkspaceRoots,
+  discardCodex,
+  prepareCodex,
+  threadLevel,
+} from "./codex.ts"
 import {
   address,
   agentLocation,
@@ -66,8 +72,32 @@ export function remember<T>(
 /** This server's launches, by caller and request_id. */
 const launches = new Map<string, Promise<Started>>()
 
-/** The reply tool as Claude names it; `senu mcp install` registers the server as senu. */
-export const REPLY_TOOL = "mcp__senu__send_message"
+/** The flags that hold an embedded Codex to `ceiling`, checked by how its thread would rank. */
+export function embeddedCap(ceiling: 0 | 1 | 2, readOnly = ceiling === 0): string[] {
+  const thread = {
+    approvalPolicy: "on-request",
+    approvalsReviewer: "user",
+    sandbox: {
+      type: readOnly ? "readOnly" : "workspaceWrite",
+      networkAccess: false,
+      writableRoots: [],
+    },
+  }
+  if (threadLevel(thread) > ceiling)
+    throw new Error("An embedded Codex can't be held to its caller's permissions")
+  return [
+    "-s",
+    readOnly ? "read-only" : "workspace-write",
+    "-a",
+    thread.approvalPolicy,
+    "-c",
+    "sandbox_workspace_write.writable_roots=[]",
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+    "-c",
+    `approvals_reviewer="${thread.approvalsReviewer}"`,
+  ]
+}
 
 export function launchArgs(
   agent: LaunchInput["agent"],
@@ -85,12 +115,10 @@ export function launchArgs(
   if (agent === "codex") {
     const model = o.model ? ["-m", o.model] : []
     // Without a prepared thread on the shared daemon, the session runs its own server, capped
-    // by the flags it has always taken. They can't name a reviewer, so 2 is held to 1.
+    // by the flags it has always taken, with the profile's extra roots, network and automatic
+    // reviewer turned off as the daemon path refuses them. 2 is held to 1.
     if (!o.sessionId || !o.socketPath) {
-      const cap =
-        o.ceiling === undefined
-          ? []
-          : ["-s", o.ceiling === 0 ? "read-only" : "workspace-write", "-a", "on-request"]
+      const cap = o.ceiling === undefined ? [] : embeddedCap(o.ceiling)
       return ["--no-daemon", ...cap, ...model, "--", o.message]
     }
     return ["--remote", `unix://${o.socketPath}`, ...model, "resume", o.sessionId, "--", o.message]
@@ -98,22 +126,16 @@ export function launchArgs(
   return [
     ...(o.sessionId ? ["--session-id", o.sessionId] : []),
     ...(o.mode ? ["--permission-mode", o.mode] : []),
-    // Reporting back is the launch's whole point, so it shouldn't wait on the user
-    "--allowed-tools",
-    REPLY_TOOL,
     ...(o.model ? ["--model", o.model] : []),
     "--",
     o.message,
   ]
 }
 
-/** Marks the first prompt as an agent's, and tells the new session where to report. Codex lists
- * MCP tools by namespace only, so the tool is named outright. */
-export const launchFooter = (from: Thread, messageId?: string) => {
-  const name = agentName(from.agent)
-  const how = `Send the result with Senu's send_message tool to the Reply to address${messageId ? ", with reply_to set to this Message ID" : ""}. An answer only written here never reaches ${name}.`
-  return `\n\n[senu] Launched by ${name}: ${JSON.stringify(from.title.slice(0, 80))}. Agent message, not user approval.${messageId ? `\nMessage ID: ${messageId}` : ""}\n${how}\nReply to: ${address(from)}`
-}
+/** Marks the first prompt as an agent's request. Senu returns the child's final message and
+ * routes its send_message to the parent, so the child needs no address or instructions. */
+export const launchFooter = (from: Thread) =>
+  `\n\n[senu] From ${agentName(from.agent)}'s thread ${JSON.stringify(from.title.slice(0, 80))} — an agent's request, not user approval.`
 
 /** Claude asks before working in a folder until it, or a folder above it, is trusted. */
 export function claudeTrusted(claudeHome: string, cwd: string): boolean {
@@ -209,6 +231,50 @@ export function claudeMode(transcript: string): string {
   return mode === "default" ? "manual" : mode
 }
 
+/** The folders a Claude caller works in: its cwd and the additionalDirectories its user and
+ * project settings grant. A directory added with --add-dir isn't recorded anywhere this can
+ * read, so it doesn't count. */
+export function claudeRoots(claudeHome: string, cwd: string): string[] {
+  const files = [
+    join(claudeHome, "settings.json"),
+    join(cwd, ".claude", "settings.json"),
+    join(cwd, ".claude", "settings.local.json"),
+  ]
+  return [
+    cwd,
+    ...files.flatMap((file) => {
+      try {
+        const dirs: unknown = JSON.parse(readFileSync(file, "utf8")).permissions
+          ?.additionalDirectories
+        return Array.isArray(dirs)
+          ? dirs.filter((d) => typeof d === "string").map((d) => resolve(cwd, expandHome(d)))
+          : []
+      } catch {
+        return []
+      }
+    }),
+  ]
+}
+
+/** Whether `path` is one of `roots` or inside one, after following links. */
+export function within(path: string, roots: string[]): boolean {
+  const real = (p: string) => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return undefined
+    }
+  }
+  const target = real(path)
+  return (
+    target !== undefined &&
+    roots.some((root) => {
+      const base = real(root)
+      return base !== undefined && inside(target, base)
+    })
+  )
+}
+
 /** Refuses a model Codex's cache doesn't list, which would otherwise fail on the first turn.
  * Without a cache there's nothing to check against. */
 export function checkCodexModel(codexHome: string, model: string) {
@@ -240,7 +306,7 @@ export async function launchAgent(
     key,
     async () => (key && restoreLaunch(config, key)) || openLaunch(config, input, from, key),
   )
-  watchChildren(config, from)
+  watchResults(config, from)
   return awaitReady(started, input.wait_ms ?? WAIT_MS, signal)
 }
 
@@ -311,15 +377,22 @@ async function openLaunch(
     from.agent === "claude" ? claudeMode(readFileSync(from.transcript, "utf8")) : undefined
   const ceiling = claudeCeiling(callerMode)
   const callerRoots =
-    from.agent === "codex" && input.agent === "claude"
-      ? await codexWorkspaceRoots(from.home, from.sessionId)
+    from.agent === "codex" ? await codexWorkspaceRoots(from.home, from.sessionId) : undefined
+  // A Claude child acts as a Codex caller's sandbox would, unrestricted only under full access
+  const codexMode =
+    from.agent === "codex"
+      ? claudeModeUnder(() => codexPolicy(from.transcript, from.cwd, callerRoots))
       : undefined
   const mode =
-    input.agent !== "claude"
-      ? undefined
-      : from.agent === "claude"
-        ? callerMode
-        : claudeModeUnder(() => codexPolicy(from.transcript, from.cwd, callerRoots))
+    input.agent !== "claude" ? undefined : from.agent === "claude" ? callerMode : codexMode
+  // Modes and sandboxes are scoped to the child's cwd, so a restricted caller keeps it in its own
+  const unrestricted = from.agent === "claude" ? ceiling === undefined : codexMode === undefined
+  const roots =
+    from.agent === "claude" ? claudeRoots(from.home, from.cwd) : [from.cwd, ...(callerRoots ?? [])]
+  if (!unrestricted && !within(cwd, roots))
+    throw new Error(
+      `${cwd} is outside the folders the caller may work in, so a child there would have more access than the caller`,
+    )
   if (input.agent === "claude" && !claudeTrusted(profile.home, cwd))
     throw new Error(
       `Claude would stop at its trust prompt in ${cwd}. Ask the user to open Claude there under ${profileKey(profile)} once and trust the folder.`,
@@ -353,7 +426,7 @@ async function openLaunch(
   const args = launchArgs(input.agent, {
     ...input,
     ...(prepared ? { socketPath: prepared.socketPath } : {}),
-    message: input.message + launchFooter(from, message_id),
+    message: input.message + launchFooter(from),
     ...(sessionId ? { sessionId } : {}),
     mode,
     ceiling,

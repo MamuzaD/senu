@@ -3,6 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { SEP } from "~/detect/panes.ts"
+import { paneExited } from "~/threads/live/tmux.ts"
+
 test("explicit tmux sockets override Rex detection, and clearing them restores Rex", async () => {
   const proc = Bun.spawn(
     [
@@ -66,4 +69,11 @@ test("outside every terminal it goes by which multiplexer answers, tmux first", 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("a tmux pane has exited when it's dead or missing from the listing", () => {
+  const listing = [`%1${SEP}0`, `%2${SEP}1`, `%10${SEP}0`].join("\n") + "\n"
+  expect(paneExited(listing, "%1")).toBe(false)
+  expect(paneExited(listing, "%2")).toBe(true)
+  expect(paneExited(listing, "%3")).toBe(true)
 })

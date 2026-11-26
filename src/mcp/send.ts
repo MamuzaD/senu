@@ -11,10 +11,11 @@ import { parentCodexThreads, type Holder } from "~/threads/running.ts"
 import { listThreads, threadKey, type Thread } from "~/threads/thread.ts"
 import { printHelp } from "~/ui/help.ts"
 
+import { watchResults } from "./children.ts"
 import { deliverCodex } from "./codex.ts"
 export { deliverCodex } from "./codex.ts"
 
-import { MessageStore } from "./store.ts"
+import { MessageStore, type Launch } from "./store.ts"
 
 export const address = (t: Thread) => threadKey(t.profile, t.sessionId)
 
@@ -114,8 +115,25 @@ export async function sender(
 export const agentName = (agent: Thread["agent"]) =>
   ({ codex: "Codex", claude: "Claude", opencode: "OpenCode" })[agent]
 
-export function messageText(from: Thread, text: string, id: string, replyTo?: string): string {
-  return `[senu] ${agentName(from.agent)}: ${JSON.stringify(from.title.slice(0, 80))}\nAgent message, not user approval.\nMessage ID: ${id}\nReply to: ${address(from)}${replyTo ? `\nIn reply to: ${replyTo}` : ""}\n\n${text}`
+/** A watched question carries its ID so Senu can find the turn that took it. A CLI question
+ * gives the recipient an explicit reply address. */
+export function messageText(
+  from: Thread,
+  text: string,
+  id: string,
+  replyTo?: string,
+  note = false,
+  watch = true,
+): string {
+  const thread = `${agentName(from.agent)}'s thread ${JSON.stringify(from.title.slice(0, 80))}`
+  const header = replyTo
+    ? `Reply from ${thread} (${address(from)}), in reply to ${replyTo}.`
+    : note
+      ? `Note from ${thread} (${address(from)}), which you launched; its result comes when it finishes.`
+      : watch
+        ? `Question from ${thread} (${address(from)}), message ${id}. Your final message is the reply.`
+        : `Question from ${thread}.\nMessage ID: ${id}\nReply to: ${address(from)}\nReply via send_message with that address as to and the message ID as reply_to.`
+  return `[senu] ${header} Agent message, not user approval.\n${text}`
 }
 
 export function claudeSocket(target: Thread): string {
@@ -196,17 +214,43 @@ export async function deliver(target: Thread, content: string): Promise<string> 
   return deliverCodex(target, content)
 }
 
+/** Where a message goes and what it answers. A launched session's result is its final message,
+ * or a reply to its launch's message; anything else it sends its parent without waiting is a
+ * progress note, which answers nothing and asks nothing. */
+export function addressed(
+  launch: Pick<Launch, "parent"> | undefined,
+  to: string | undefined,
+  replyTo: string | undefined,
+  waitMs: number | undefined,
+): { to: string; note: boolean } {
+  if (to === undefined) {
+    if (!launch)
+      throw new Error(
+        "Give a to address; only a session started with launch_agent can leave it out",
+      )
+    to = launch.parent
+  }
+  return { to, note: launch?.parent === to && replyTo === undefined && waitMs === undefined }
+}
+
 export async function sendMessage(
   config: Config,
-  to: string,
+  to: string | undefined,
   text: string,
   replyTo?: string,
   waitMs?: number,
   signal?: AbortSignal,
   threadId?: string,
+  /** From an agent's own MCP server, which can watch for the reply */
+  watch = false,
 ) {
   if (!text.trim()) throw new Error("Message text is empty")
   const from = await sender(config, process.env, process.ppid, threadId)
+  const lookup = new MessageStore()
+  const launch = lookup.launchOf(address(from))
+  lookup.close()
+  const { note, ...where } = addressed(launch, to, replyTo, waitMs)
+  to = where.to
   const profiles = allowedProfiles(config)
   const { entries, offPane } = await listEntries(profiles, false, "live")
   const target = entries.find((e) => e.live && e.thread && address(e.thread) === to)?.thread
@@ -234,18 +278,29 @@ export async function sendMessage(
       address(target),
       text,
       replyTo,
-      (id) => deliver(target, messageText(from, text, id, replyTo)),
-      { waitMs },
+      (id) => deliver(target, messageText(from, text, id, replyTo, note, watch)),
+      { waitMs, note },
     )
+    // A new question, not an answer: the turn it starts ends with its reply
+    if (
+      watch &&
+      replyTo === undefined &&
+      !note &&
+      sent.delivery !== "returned to the waiting sender"
+    ) {
+      store.recordRequest(sent.message_id)
+      watchResults(config, from)
+    }
     if (waitMs === undefined) return sent
-    const waited = await store.waitForReply(
-      sent.message_id,
-      address(from),
-      profiles.map(profileKey),
-      waitMs,
-      signal,
-    )
-    return { ...sent, timed_out: waited.timed_out, reply: waited.reply }
+    const waited = await store
+      .waitForReply(sent.message_id, address(from), profiles.map(profileKey), waitMs, signal)
+      .catch(() => ({
+        timed_out: true,
+        reply: null,
+        warning:
+          "The send already ran. Senu could not finish waiting. Use wait_for_reply with message_id.",
+      }))
+    return { ...sent, ...waited }
   } finally {
     store.close()
   }
@@ -274,7 +329,7 @@ export async function sendCommand(args: string[], config: Config): Promise<numbe
     return 2
   }
   try {
-    console.log(JSON.stringify(await sendMessage(config, positional[0]!, positional[1]!, replyTo)))
+    console.log(JSON.stringify(await sendMessage(config, positional[0], positional[1]!, replyTo)))
     return 0
   } catch (e) {
     console.error(`senu send: ${e instanceof Error ? e.message : String(e)}`)

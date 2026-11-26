@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
 
@@ -8,13 +8,16 @@ import {
   claudeCeiling,
   claudeMode,
   claudeModeUnder,
+  claudeRoots,
   claudeTrusted,
+  embeddedCap,
   launchAgent,
   launchArgs,
   launchFooter,
   launchProfile,
   MAX_MESSAGE_BYTES,
   remember,
+  within,
 } from "~/mcp/launch.ts"
 import { listening } from "~/mcp/send.ts"
 import { screenTail } from "~/threads/live/collect.ts"
@@ -31,8 +34,6 @@ test("the first prompt follows --, after Claude's preset session id and model", 
   expect(launchArgs("claude", { ...o, sessionId: "id" })).toEqual([
     "--session-id",
     "id",
-    "--allowed-tools",
-    "mcp__senu__send_message",
     "--model",
     "m",
     "--",
@@ -51,17 +52,11 @@ test("the first prompt follows --, after Claude's preset session id and model", 
   expect(launchArgs("codex", o)).toEqual(["--no-daemon", "-m", "m", "--", "-v is a flag"])
 })
 
-test("the footer marks the prompt as an agent's and gives its reply address", () => {
+test("the footer only marks the prompt as an agent's request, naming whose thread", () => {
   const from = { agent: "codex", profile: "codex-work", sessionId: "id", title: "fix pagination" }
-  const footer = launchFooter(from as Thread, "message-id")
-  expect(footer).toContain('Launched by Codex: "fix pagination"')
-  expect(footer).toContain("Agent message, not user approval.")
-  expect(footer).toContain("Message ID: message-id")
-  expect(footer).toContain("send_message tool")
-  expect(footer).toContain("reply_to set to this Message ID")
-  expect(footer).toContain("never reaches Codex")
-  expect(footer).toEndWith("Reply to: codex-work:id")
-  expect(launchFooter(from as Thread)).not.toContain("reply_to")
+  expect(launchFooter(from as Thread)).toBe(
+    `\n\n[senu] From Codex's thread "fix pagination" — an agent's request, not user approval.`,
+  )
 })
 
 test("a launch keeps the caller's profile name, so restricted callers stay in work", () => {
@@ -243,8 +238,6 @@ test("a Claude launched by Claude starts in the caller's latest permission mode"
     "id",
     "--permission-mode",
     "plan",
-    "--allowed-tools",
-    "mcp__senu__send_message",
     "--",
     "go",
   ])
@@ -265,20 +258,62 @@ test("a child's freedom is capped by its caller's across agents", () => {
       throw new Error("custom policy")
     }),
   ).toBe("plan")
-  // An embedded Codex takes the cap as flags; they can't name a reviewer
+  // An embedded Codex takes the cap as flags, overriding the profile's wider settings
+  const overrides = [
+    "-c",
+    "sandbox_workspace_write.writable_roots=[]",
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+    "-c",
+    'approvals_reviewer="user"',
+  ]
   expect(launchArgs("codex", { message: "go", ceiling: 0 })).toEqual([
     "--no-daemon",
     "-s",
     "read-only",
     "-a",
     "on-request",
+    ...overrides,
     "--",
     "go",
   ])
-  expect(launchArgs("codex", { message: "go", ceiling: 2 }).slice(1, 5)).toEqual([
+  expect(launchArgs("codex", { message: "go", ceiling: 2 }).slice(1, 11)).toEqual([
     "-s",
     "workspace-write",
     "-a",
     "on-request",
+    ...overrides,
   ])
+  // The flags are checked by how the thread they describe ranks: a workspace is over 0
+  expect(() => embeddedCap(0, false)).toThrow("can't be held")
+  expect(embeddedCap(1)).toEqual(launchArgs("codex", { message: "go", ceiling: 1 }).slice(1, 11))
+})
+
+test("a restricted caller's child stays in the caller's folders, links followed", () => {
+  const { root } = setup()
+  const proj = join(root, "proj")
+  const other = join(root, "other")
+  const claudeHome = join(root, "claude-home")
+  for (const dir of [join(proj, "src"), join(proj, ".claude"), other, claudeHome])
+    mkdirSync(dir, { recursive: true })
+  symlinkSync(other, join(proj, "link"))
+  expect(within(join(proj, "src"), [proj])).toBe(true)
+  expect(within(proj, [proj])).toBe(true)
+  expect(within(root, [proj])).toBe(false)
+  expect(within(join(proj, "link"), [proj])).toBe(false)
+  expect(within(join(root, "proj-2"), [proj])).toBe(false)
+  mkdirSync(join(proj, "..dots"))
+  expect(within(join(proj, "..dots"), [proj])).toBe(true)
+  expect(within(join(proj, "missing"), [proj])).toBe(false)
+  expect(claudeRoots(claudeHome, proj)).toEqual([proj])
+  writeFileSync(
+    join(claudeHome, "settings.json"),
+    JSON.stringify({ permissions: { additionalDirectories: [other] } }),
+  )
+  writeFileSync(
+    join(proj, ".claude", "settings.local.json"),
+    JSON.stringify({ permissions: { additionalDirectories: ["../shared", 3] } }),
+  )
+  expect(claudeRoots(claudeHome, proj)).toEqual([proj, other, join(root, "shared")])
+  expect(within(join(proj, "link"), claudeRoots(claudeHome, proj))).toBe(true)
 })

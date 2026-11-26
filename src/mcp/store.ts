@@ -46,6 +46,8 @@ export interface Launch {
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 const CLAIM_WINDOW_MS = 1000
+/** How long a claimed report may stay unfinished before another server takes it over */
+const STALE_CLAIM_MS = 60_000
 
 /** The pane each launched thread was opened in, by `threadKey`; empty without a store. */
 export function launchedPanes(path = join(stateDir, "messages.sqlite")): Map<string, string> {
@@ -110,6 +112,11 @@ export class MessageStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS launch_parents ON launches(parent);
+      CREATE TABLE IF NOT EXISTS requests (
+        message_id TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        claimed_at INTEGER
+      );
       CREATE TABLE IF NOT EXISTS servers (
         address TEXT PRIMARY KEY,
         version TEXT NOT NULL,
@@ -177,16 +184,16 @@ export class MessageStore {
     )
   }
 
-  /** Takes the right to report a launch's result. A claim older than `staleMs` belonged to a
-   * server that died before finishing, so the report is at least once, never lost. */
-  claimLaunch(id: string, staleMs: number, now = Date.now()) {
+  /** Takes the right to report a launch's result. A stale claim belonged to a server that died
+   * before finishing, so the report is at least once, never lost. */
+  claimLaunch(id: string, now = Date.now()) {
     return (
       this.db
         .query(
           `UPDATE launches SET result = 'claimed', claimed_at = ?1 WHERE launch_id = ?2
            AND (result IS NULL OR (result = 'claimed' AND claimed_at < ?1 - ?3))`,
         )
-        .run(now, id, staleMs).changes === 1
+        .run(now, id, STALE_CLAIM_MS).changes === 1
     )
   }
 
@@ -198,16 +205,87 @@ export class MessageStore {
     )
   }
 
-  /** A caller's launches, newest first, with whether each has sent its parent anything since. */
+  /** A caller's launches, newest first, with whether each one's result reached its caller: a
+   * reply to its launch message, or a result Senu reported, which may have gone as the reply to
+   * a waited request or been sent already. */
   launchesBy(parent: string) {
     return this.db
       .query<Launch & { replied: number }, [string]>(
-        `SELECT launches.*, EXISTS (
+        `SELECT launches.*, (COALESCE(launches.result, '') IN ('replied', 'reported') OR EXISTS (
            SELECT 1 FROM messages WHERE "from" = launches.child AND "to" = launches.parent
-           AND created_at >= launches.created_at AND status != 'failed') AS replied
+           AND reply_to = launches.message_id AND status IN ('delivered', 'uncertain'))) AS replied
          FROM launches WHERE parent = ? ORDER BY rowid DESC`,
       )
       .all(parent)
+  }
+
+  /** The launch that started `child`, newest first, so a child can reply without an address. */
+  launchOf(child: string) {
+    return (
+      this.db
+        .query<Launch, [string]>(
+          "SELECT * FROM launches WHERE child = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(child) ?? undefined
+    )
+  }
+
+  /** Marks a message an agent sent as a request: the turn it starts ends with its reply. */
+  recordRequest(messageId: string) {
+    this.db
+      .query("INSERT OR IGNORE INTO requests (message_id, state) VALUES (?, 'open')")
+      .run(messageId)
+  }
+
+  /** `from`'s open requests that were delivered, or may have been, and have no reply yet, oldest
+   * first. */
+  openRequests(from: string, since: number) {
+    return this.db
+      .query<{ message_id: string; to: string; created_at: number }, [string, number, number]>(
+        `SELECT m.message_id, m."to", m.created_at FROM requests r
+         JOIN messages m ON m.message_id = r.message_id
+         WHERE m."from" = ? AND m.created_at >= ? AND m.status IN ('delivered', 'uncertain')
+           AND (r.state = 'open' OR (r.state = 'claimed' AND r.claimed_at < ?))
+           AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.reply_to = m.message_id
+             AND a."from" = m."to" AND a.status != 'failed')
+         ORDER BY m.created_at`,
+      )
+      .all(from, since, Date.now() - STALE_CLAIM_MS)
+  }
+
+  /** Claims a request's automatic reply, so two servers never both send it; stale claims are
+   * taken over as a launch's are. */
+  claimRequest(messageId: string, now = Date.now()) {
+    return (
+      this.db
+        .query(
+          `UPDATE requests SET state = 'claimed', claimed_at = ?1 WHERE message_id = ?2
+           AND (state = 'open' OR (state = 'claimed' AND claimed_at < ?1 - ?3))`,
+        )
+        .run(now, messageId, STALE_CLAIM_MS).changes === 1
+    )
+  }
+
+  /** A message `from` already sent `to` with exactly `text` since `since`, so the same final
+   * message isn't sent twice, as a launch result and as a request's reply. */
+  alreadySent(from: string, to: string, text: string, since: number) {
+    return this.db
+      .query<{ message_id: string }, [string, string, string, number]>(
+        `SELECT message_id FROM messages WHERE "from" = ? AND "to" = ? AND text = ?
+         AND created_at >= ? AND status IN ('delivered', 'uncertain') ORDER BY rowid LIMIT 1`,
+      )
+      .get(from, to, text, since)?.message_id
+  }
+
+  /** Makes `replyId` the answer a wait for `messageId` returns. */
+  pinAnswer(messageId: string, replyId: string) {
+    this.db
+      .query("INSERT OR IGNORE INTO answers (message_id, reply_id) VALUES (?, ?)")
+      .run(messageId, replyId)
+  }
+
+  closeRequest(messageId: string, state: "replied" | "failed") {
+    this.db.query("UPDATE requests SET state = ? WHERE message_id = ?").run(state, messageId)
   }
 
   /** Records the Senu version serving a session, for its peers' list_agents. */
@@ -257,7 +335,7 @@ export class MessageStore {
    * the awaited message whether or not `replyTo` names it, and delivered as a new turn only if
    * the wait ends without claiming it. `waitMs` starts the sender's own wait before delivery, so
    * no reply can arrive ahead of it; such a message is a question, so without `replyTo` it
-   * answers no wait. */
+   * answers no wait. Neither does a `note`, a launched session's progress note to its parent. */
   async send(
     from: string,
     to: string,
@@ -267,7 +345,8 @@ export class MessageStore {
     {
       claimWindowMs = CLAIM_WINDOW_MS,
       waitMs,
-    }: { claimWindowMs?: number; waitMs?: number | undefined } = {},
+      note = false,
+    }: { claimWindowMs?: number; waitMs?: number | undefined; note?: boolean } = {},
   ) {
     if (replyTo !== undefined) this.checkReply(from, to, replyTo)
     const id = crypto.randomUUID()
@@ -275,11 +354,12 @@ export class MessageStore {
       .transaction(() => {
         const now = Date.now()
         this.db.query("DELETE FROM messages WHERE created_at < ?").run(now - RETENTION_MS)
-        this.db.exec(
-          "DELETE FROM answers WHERE message_id NOT IN (SELECT message_id FROM messages)",
-        )
+        this.db.exec(`
+          DELETE FROM answers WHERE message_id NOT IN (SELECT message_id FROM messages);
+          DELETE FROM requests WHERE message_id NOT IN (SELECT message_id FROM messages);
+        `)
         const awaitedByPeer =
-          waitMs === undefined
+          waitMs === undefined && !note
             ? this.db
                 .query<{ message_id: string }, [string, string, number]>(
                   `SELECT waits.message_id FROM waits JOIN messages USING (message_id)

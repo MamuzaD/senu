@@ -14,7 +14,9 @@ const args = process.argv.slice(2);
 appendFileSync(process.env.REX_TEST_LOG, JSON.stringify(args) + "\\n");
 const passes = process.env.REX_TEST_PASS_WITH && args.includes(process.env.REX_TEST_PASS_WITH);
 if (process.env.REX_TEST_FAIL && args.includes(process.env.REX_TEST_FAIL) && !passes) process.exit(1);
-console.log(args.includes("client.list")
+console.log(args.includes("session.view") && process.env.REX_TEST_VIEW
+  ? process.env.REX_TEST_VIEW
+  : args.includes("client.list")
   ? (args.includes("-S") ? process.env.REX_TEST_REMOTE_CLIENTS : process.env.REX_TEST_CLIENTS)
   : args.includes("inspect")
   ? JSON.stringify({ session_id: "session:here", windows: [] })
@@ -36,14 +38,20 @@ const cli = { client_id: "client:cli", info: { kind: "cli" }, principal: { trans
 async function invoke(
   expression: string,
   fail = "",
-  opts: { clients?: object[]; remoteClients?: object[]; client?: string; passWith?: string } = {},
+  opts: {
+    clients?: object[]
+    remoteClients?: object[]
+    client?: string
+    passWith?: string
+    view?: object
+  } = {},
 ) {
   const log = join(dir, `${crypto.randomUUID()}.jsonl`)
   const proc = Bun.spawn(
     [
       process.execPath,
       "--eval",
-      `import { rexJump, rexJumpClient, rexMux, rexOpenWindow } from ${JSON.stringify(modulePath)}; console.log(await (${expression}));`,
+      `import { rexExited, rexJump, rexJumpClient, rexMux, rexOpenWindow } from ${JSON.stringify(modulePath)}; console.log(await (${expression}));`,
     ],
     {
       env: {
@@ -59,6 +67,7 @@ async function invoke(
           clients: opts.remoteClients ?? opts.clients ?? [],
         }),
         REX_CLIENT: opts.client ?? "",
+        REX_TEST_VIEW: opts.view ? JSON.stringify(opts.view) : "",
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -326,5 +335,35 @@ describe("Rex on another server", () => {
       "block.close",
       JSON.stringify({ session_id: "session:there", block_id: "block:target" }),
     ])
+  })
+})
+
+describe("Rex exited", () => {
+  const block = 'rexExited("session:here/block:agent")'
+  const failing = "com.superlogical.terminal.process"
+  const view = (...ids: string[]) => ({
+    session_id: "session:here",
+    windows: [
+      {
+        window_id: "window:1",
+        layers: [
+          {
+            kind: "tiles",
+            blocks: ids.map((block_id) => ({ block_id, flavor: "com.superlogical.terminal.pty" })),
+          },
+        ],
+      },
+    ],
+  })
+
+  test("a block whose process call works is running", async () => {
+    expect((await invoke(block)).out).toBe("false")
+  })
+
+  test("a failed process call is a closed block only if its session answers without it", async () => {
+    expect((await invoke(block, "api")).out).toBe("false")
+    expect((await invoke(block, failing)).out).toBe("false")
+    expect((await invoke(block, failing, { view: view("block:agent") })).out).toBe("false")
+    expect((await invoke(block, failing, { view: view("block:other") })).out).toBe("true")
   })
 })

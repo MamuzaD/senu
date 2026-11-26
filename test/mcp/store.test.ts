@@ -4,7 +4,7 @@ import { statSync } from "node:fs"
 import { join } from "node:path"
 
 import { DeliveryUncertainError } from "~/mcp/delivery.ts"
-import { MessageStore } from "~/mcp/store.ts"
+import { MessageStore, type Message } from "~/mcp/store.ts"
 
 import { cleanup, setup } from "../chats.ts"
 
@@ -229,7 +229,7 @@ test("a wait keeps returning its first reply after an earlier one is delivered l
   }
 })
 
-test("sending drops messages older than a week, with their pinned replies", async () => {
+test("sending drops messages older than a week, with their pinned replies and requests", async () => {
   const { root } = setup()
   const path = join(root, "messages.sqlite")
   const store = new MessageStore(path)
@@ -238,12 +238,13 @@ test("sending drops messages older than a week, with their pinned replies", asyn
     db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n
   try {
     const old = await store.send(from, to, "old question", undefined, async () => "delivered")
+    store.recordRequest(old.message_id)
     await store.send(to, from, "old answer", old.message_id, async () => "delivered")
     void store.send(from, to, "never delivered", undefined, () => new Promise(() => {}))
     expect((await store.waitForReply(old.message_id, from, profiles, 1)).reply?.text).toBe(
       "old answer",
     )
-    expect([count("messages"), count("answers")]).toEqual([3, 1])
+    expect([count("messages"), count("answers"), count("requests")]).toEqual([3, 1, 1])
     const week = 7 * 24 * 60 * 60 * 1000
     db.run("UPDATE messages SET created_at = ?", [Date.now() - week + 60_000])
     const kept = await store.send(from, to, "inside the week", undefined, async () => "delivered")
@@ -253,7 +254,7 @@ test("sending drops messages older than a week, with their pinned replies", asyn
       kept.message_id,
     ])
     const fresh = await store.send(from, to, "fresh", undefined, async () => "delivered")
-    expect([count("messages"), count("answers")]).toEqual([2, 0])
+    expect([count("messages"), count("answers"), count("requests")]).toEqual([2, 0, 0])
     expect(store.sent(fresh.message_id, from, profiles).text).toBe("fresh")
     expect(() => store.sent(old.message_id, from, profiles)).toThrow("Message not found")
     await rejects(
@@ -361,6 +362,26 @@ test("a message to a waiting peer answers its wait without reply_to", async () =
   }
 })
 
+test("a progress note to a waiting parent is delivered, not taken as the reply", async () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "note.sqlite"))
+  const parent = "claude-work:parent"
+  const child = "codex-work:child"
+  const id = crypto.randomUUID()
+  try {
+    store.launchMessage(id, parent, child, "do the task")
+    store.launchStatus(id, "delivered")
+    abandonWait(store["db"], id)
+    const note = await store.send(child, parent, "starting", undefined, async () => "handed", {
+      note: true,
+    })
+    expect(note.delivery).toBe("handed")
+    expect(store.reply({ message_id: id, from: parent, to: child } as Message)).toBeNull()
+  } finally {
+    store.close()
+  }
+})
+
 test("a launch result is correlated and survives reopening the parent's store", async () => {
   const { root } = setup()
   const path = join(root, "launch.sqlite")
@@ -438,19 +459,95 @@ test("a launch is found by its request key from another process and reports its 
     b.launchUpdate(launch.launch_id, "gone")
     expect(b.launchFor(launch.request_key)).toMatchObject({ state: "gone", child })
     expect(b.launchesBy(parent)[0]!.replied).toBe(0)
+    // A question or a progress note isn't the result, nor is a reply that wasn't delivered
+    await b.send(child, parent, "which branch?", undefined, async () => "submitted", { waitMs: 1 })
+    await b.send(child, parent, "starting", undefined, async () => "submitted", { note: true })
+    await rejects(
+      b.send(child, parent, "done", message_id, () => Promise.reject(new Error("gone"))),
+      "Not delivered",
+    )
+    expect(b.launchesBy(parent)[0]!.replied).toBe(0)
     await b.send(child, parent, "done", message_id, async () => "submitted")
     expect(b.launchesBy(parent)[0]!.replied).toBe(1)
     expect(b.launchesBy(child)).toEqual([])
     // Only one writer claims a result, and only from the state it saw
-    expect(b.claimLaunch(launch.launch_id, 60_000, 1000)).toBe(true)
-    expect(b.claimLaunch(launch.launch_id, 60_000, 2000)).toBe(false)
+    expect(b.claimLaunch(launch.launch_id, 1000)).toBe(true)
+    expect(b.claimLaunch(launch.launch_id, 2000)).toBe(false)
     // A server that died mid-report loses its claim once it's stale
-    expect(b.claimLaunch(launch.launch_id, 60_000, 62_000)).toBe(true)
+    expect(b.claimLaunch(launch.launch_id, 62_000)).toBe(true)
     expect(b.launchResult(launch.launch_id, "claimed", "reported")).toBe(true)
     expect(b.launchesBy(parent)[0]!.result).toBe("reported")
+    // A reported result reached the parent, by whichever message carried it
+    const other = { ...launch, launch_id: crypto.randomUUID(), request_key: `${parent} r2` }
+    b.recordLaunch({ ...other, child, pane_id: "%8", message_id: crypto.randomUUID() })
+    expect(b.launchesBy(parent)[0]!.replied).toBe(0)
+    expect(b.claimLaunch(other.launch_id)).toBe(true)
+    expect(b.launchResult(other.launch_id, "claimed", "reported")).toBe(true)
+    expect(b.launchesBy(parent)[0]!.replied).toBe(1)
     expect(b.launchNudged(launch.launch_id)).toBe(true)
     expect(b.launchNudged(launch.launch_id)).toBe(false)
   } finally {
     b.close()
   }
+})
+
+test("a launched session finds its parent, and only its own newest launch", () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "launch-of.sqlite"))
+  const launch = (child: string | null, parent: string, message_id: string | null) => ({
+    launch_id: crypto.randomUUID(),
+    request_key: null,
+    parent,
+    child,
+    agent: "codex" as const,
+    profile: "codex-work",
+    cwd: "/work",
+    mux: "rex",
+    pane_id: "s/b",
+    location: "s:2",
+    message_id,
+    state: "ready" as const,
+  })
+  store.recordLaunch(launch("codex-work:child", "claude-work:first", "m1"))
+  expect(store.launchOf("codex-work:child")).toMatchObject({
+    parent: "claude-work:first",
+    message_id: "m1",
+  })
+  expect(store.launchOf("codex-work:other")).toBeUndefined()
+  store.close()
+})
+
+test("a request, delivered or maybe, stays open until it's answered or claimed, and is claimed once", async () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "requests.sqlite"))
+  const deliver = async () => "handed over"
+  const asked = await store.send("claude-work:a", "codex-work:b", "question?", undefined, deliver)
+  const answered = await store.send("claude-work:a", "codex-work:b", "another?", undefined, deliver)
+  const unsure = await store.send("claude-work:a", "codex-work:c", "maybe?", undefined, () =>
+    Promise.reject(new DeliveryUncertainError("disconnected")),
+  )
+  const failed = await store
+    .send("claude-work:a", "codex-work:c", "lost?", undefined, () =>
+      Promise.reject(new Error("refused")),
+    )
+    .catch(() =>
+      store["db"]
+        .query<{ message_id: string }, []>("SELECT message_id FROM messages WHERE text = 'lost?'")
+        .get()!,
+    )
+  for (const m of [asked, answered, unsure, failed]) store.recordRequest(m.message_id)
+  await store.send("codex-work:b", "claude-work:a", "an answer", answered.message_id, deliver)
+  const open = store.openRequests("claude-work:a", 0)
+  expect(open.map((r) => r.message_id)).toEqual([asked.message_id, unsure.message_id])
+  expect(open[0]).toMatchObject({ to: "codex-work:b" })
+  store.closeRequest(unsure.message_id, "replied")
+  expect(store.openRequests("codex-work:b", 0)).toEqual([])
+  expect(store.claimRequest(asked.message_id)).toBe(true)
+  expect(store.claimRequest(asked.message_id)).toBe(false)
+  expect(store.openRequests("claude-work:a", 0)).toEqual([])
+  // A server that died mid-reply loses its claim once it's stale
+  expect(store.claimRequest(asked.message_id, Date.now() + 61_000)).toBe(true)
+  store.closeRequest(asked.message_id, "replied")
+  expect(store.claimRequest(asked.message_id)).toBe(false)
+  store.close()
 })
