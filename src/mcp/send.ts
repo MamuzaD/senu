@@ -317,24 +317,17 @@ export async function sendMessage(
   try {
     if (replyTo !== undefined) store.checkReply(address(from), address(target), replyTo)
     takeSend()
+    const request = watch && replyTo === undefined && !note
     const sent = await store.send(
       address(from),
       address(target),
       message,
       replyTo,
       (id) => deliver(target, messageText(from, message, id, replyTo, note, watch)),
-      { waitMs, note },
+      { waitMs, request },
     )
     // A new question, not an answer: the turn it starts ends with its reply
-    if (
-      watch &&
-      replyTo === undefined &&
-      !note &&
-      sent.delivery !== "returned to the waiting sender"
-    ) {
-      store.recordRequest(sent.message_id)
-      watchResults(config, from)
-    }
+    if (request) watchResults(config, from)
     if (waitMs === undefined) return sent
     const waited = await store
       .waitForReply(sent.message_id, address(from), profiles.map(profileKey), waitMs, signal)

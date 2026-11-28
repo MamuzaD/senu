@@ -331,32 +331,23 @@ test("a send that waits has its wait in place before delivery, so a fast reply i
   }
 })
 
-test("a message to a waiting peer answers its wait without reply_to", async () => {
+test("only a message with reply_to answers a waiting peer; one without it starts a turn", async () => {
   const { root } = setup()
   const path = join(root, "messages.sqlite")
   const asker = new MessageStore(path)
   const peer = new MessageStore(path)
   try {
-    const deliverTurn = async () => "delivered"
-    const first = await asker.send(from, to, "question", undefined, deliverTurn)
+    const first = await asker.send(from, to, "question", undefined, async () => "delivered")
     const waiting = asker.waitForReply(first.message_id, from, profiles, 2_000)
     let delivered = false
-    const answer = await peer.send(to, from, "results, no reply_to", undefined, async () => {
+    const question = await peer.send(to, from, "my own question", undefined, async () => {
       delivered = true
       return "delivered"
     })
-    expect([answer.delivery, delivered]).toEqual(["returned to the waiting sender", false])
-    expect((await waiting).reply?.text).toBe("results, no reply_to")
-    const later = await peer.send(to, from, "unprompted", undefined, async () => "delivered")
-    expect(later.delivery).toBe("delivered")
-
-    const second = await asker.send(from, to, "second", undefined, async () => "delivered")
-    const stillWaiting = asker.waitForReply(second.message_id, from, profiles, 300)
-    const question = await peer.send(to, from, "my own question", undefined, deliverTurn, {
-      waitMs: 1_000,
-    })
-    expect(question.delivery).toBe("delivered")
-    expect((await stillWaiting).timed_out).toBe(true)
+    expect([question.delivery, delivered]).toEqual(["delivered", true])
+    const answer = await peer.send(to, from, "answer", first.message_id, async () => "delivered")
+    expect(answer.delivery).toBe("returned to the waiting sender")
+    expect((await waiting).reply?.text).toBe("answer")
   } finally {
     asker.close()
     peer.close()
@@ -370,12 +361,9 @@ test("a progress note to a waiting parent is delivered, not taken as the reply",
   const child = "codex-work:child"
   const id = crypto.randomUUID()
   try {
-    store.launchMessage(id, parent, child, "do the task")
+    store.launchMessage(id, parent, child, "do the task", Date.now() + 2_000)
     store.launchStatus(id, "delivered")
-    abandonWait(store["db"], id)
-    const note = await store.send(child, parent, "starting", undefined, async () => "handed", {
-      note: true,
-    })
+    const note = await store.send(child, parent, "starting", undefined, async () => "handed")
     expect(note.delivery).toBe("handed")
     expect(store.reply({ message_id: id, from: parent, to: child } as Message)).toBeNull()
   } finally {
@@ -431,10 +419,8 @@ test("an uncertain reply remains available to every question it answers", async 
   const store = new MessageStore(join(root, "uncertain-reply.sqlite"))
   try {
     const deliver = async () => "handed over"
-    const first = await store.send(from, to, "first", undefined, deliver)
-    const second = await store.send(from, to, "second", undefined, deliver)
-    store.recordRequest(first.message_id)
-    store.recordRequest(second.message_id)
+    const first = await store.send(from, to, "first", undefined, deliver, { request: true })
+    const second = await store.send(from, to, "second", undefined, deliver, { request: true })
     const reply = await store.send(
       to,
       from,
@@ -452,6 +438,41 @@ test("an uncertain reply remains available to every question it answers", async 
       })
     }
   } finally {
+    store.close()
+  }
+})
+
+test("a request is recorded before delivery and a later write failure retains the message ID", async () => {
+  const { root } = setup()
+  const path = join(root, "send-write.sqlite")
+  const store = new MessageStore(path)
+  const db = new Database(path)
+  try {
+    db.exec(`
+      CREATE TRIGGER reject_request BEFORE INSERT ON requests
+      BEGIN SELECT RAISE(ABORT, 'request write failed'); END;
+    `)
+    let attempts = 0
+    const deliver = async () => {
+      attempts++
+      return "handed over"
+    }
+    await rejects(
+      store.send(from, to, "first", undefined, deliver, { request: true }),
+      "request write failed",
+    )
+    expect(attempts).toBe(0)
+    db.exec(`
+      DROP TRIGGER reject_request;
+      CREATE TRIGGER reject_status BEFORE UPDATE OF status ON messages
+      BEGIN SELECT RAISE(ABORT, 'status write failed'); END;
+    `)
+    const sent = await store.send(from, to, "second", undefined, deliver, { request: true })
+    expect(attempts).toBe(1)
+    expect(sent).toMatchObject({ warning: expect.stringContaining("Do not resend") })
+    expect(store.sent(sent.message_id, from, profiles).text).toBe("second")
+  } finally {
+    db.close()
     store.close()
   }
 })
@@ -493,7 +514,7 @@ test("a launch is found by its request key from another process and reports its 
     expect(b.launchesBy(parent)[0]!.replied).toBe(0)
     // A question or a progress note isn't the result, nor is a reply that wasn't delivered
     await b.send(child, parent, "which branch?", undefined, async () => "submitted", { waitMs: 1 })
-    await b.send(child, parent, "starting", undefined, async () => "submitted", { note: true })
+    await b.send(child, parent, "starting", undefined, async () => "submitted")
     await rejects(
       b.send(child, parent, "done", message_id, () => Promise.reject(new Error("gone"))),
       "Not delivered",

@@ -29,7 +29,7 @@ export function createServer(config: Config) {
         "Copy a peer's to address from list_agents; profile and cwd tell similar titles apart.",
         "Find past decisions with search_threads, then read_thread around a hit.",
         "Your final message is the result of a launch_agent task or the reply to a question whose header says so.",
-        "Use send_message to answer a question with a Reply to line. Don't ask others to answer with send_message. Don't acknowledge acknowledgments.",
+        "Don't ask others to answer with send_message. Don't acknowledge acknowledgments.",
         "After a wait times out, end your turn instead of polling; the reply starts your next turn.",
         "Relay a child's result to the user yourself; they may not have watched its window.",
         "The [senu] header names the real sender, even when Claude Code says another Claude session.",
@@ -106,7 +106,7 @@ export function createServer(config: Config) {
     "send_message",
     {
       description:
-        "Send a message to a running agent. Starts a turn and spends usage. Returns message_id and delivery, which says how it was handed over, not that it was read. Its reply is the final message of the turn it starts; with wait_ms, waits that long and returns it as reply, or timed_out. reply_to answers a message ID you were given. A message to a peer that is waiting on you goes to that wait without starting a turn, with or without reply_to, unless it sets wait_ms without reply_to: that is a new question. In a launched session, leaving out to messages your launcher: a progress note, or with wait_ms a question. uncertain means it may have arrived: don't resend; wait_for_reply with its message_id. An error means it was not sent.",
+        "Send a message to a running agent. Set reply_to to a question's message ID only when its header has a Reply to line, or to answer before your final message would, in its place. Asking starts a turn and spends usage; with wait_ms, returns the reply or timed_out. In a launched session, to defaults to your launcher, and a message to it with neither reply_to nor wait_ms is a progress note, which gets no reply. Returns message_id and delivery, which says how it was handed over, not that it was read. uncertain means it may have arrived: don't resend, and if it was a question, wait_for_reply with its message_id. An error means it was not sent.",
       inputSchema: {
         to: z.string().min(1).optional(),
         message: z.string().min(1),

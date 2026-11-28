@@ -416,11 +416,9 @@ export class MessageStore {
       throw new Error("Reply target not found in this conversation")
   }
 
-  /** A message to a peer that is waiting on its sender is offered to that wait, as the reply to
-   * the awaited message whether or not `replyTo` names it, and delivered as a new turn only if
-   * the wait ends without claiming it. `waitMs` starts the sender's own wait before delivery, so
-   * no reply can arrive ahead of it; such a message is a question, so without `replyTo` it
-   * answers no wait. Neither does a `note`, a launched session's progress note to its parent. */
+  /** A reply to a message whose sender is waiting is offered to that wait, and delivered as a new
+   * turn only if the wait ends without claiming it. `waitMs` starts the sender's own wait before
+   * delivery, so no reply can arrive ahead of it. */
   async send(
     from: string,
     to: string,
@@ -430,12 +428,12 @@ export class MessageStore {
     {
       claimWindowMs = CLAIM_WINDOW_MS,
       waitMs,
-      note = false,
+      request = false,
       alsoAnswers = [],
     }: {
       claimWindowMs?: number
       waitMs?: number | undefined
-      note?: boolean
+      request?: boolean
       alsoAnswers?: string[]
     } = {},
   ) {
@@ -450,36 +448,17 @@ export class MessageStore {
           DELETE FROM answers WHERE message_id NOT IN (SELECT message_id FROM messages);
           DELETE FROM requests WHERE message_id NOT IN (SELECT message_id FROM messages);
         `)
-        const awaitedByPeer =
-          waitMs === undefined && !note
-            ? this.db
-                .query<{ message_id: string }, [string, string, number]>(
-                  `SELECT waits.message_id FROM waits JOIN messages USING (message_id)
-                   WHERE messages."from" = ? AND messages."to" = ? AND waits.until > ?
-                   AND waits.message_id NOT IN (SELECT message_id FROM answers)
-                   ORDER BY messages.rowid DESC LIMIT 1`,
-                )
-                .get(to, from, now)?.message_id
-            : undefined
         const waiting =
-          replyTo === undefined
-            ? awaitedByPeer !== undefined
-            : this.db
-                .query("SELECT 1 FROM waits WHERE message_id = ? AND until > ?")
-                .get(replyTo, now) !== null
+          replyTo !== undefined &&
+          this.db
+            .query("SELECT 1 FROM waits WHERE message_id = ? AND until > ?")
+            .get(replyTo, now) !== null
         this.db
           .query(
             'INSERT INTO messages (message_id, "from", "to", text, reply_to, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
           )
-          .run(
-            id,
-            from,
-            to,
-            text,
-            replyTo ?? awaitedByPeer ?? null,
-            waiting ? "offered" : "pending",
-            now,
-          )
+          .run(id, from, to, text, replyTo ?? null, waiting ? "offered" : "pending", now)
+        if (request) this.recordRequest(id)
         for (const answer of alsoAnswers) this.pinAnswer(answer, id)
         if (waitMs !== undefined)
           this.db.query("INSERT INTO waits (message_id, until) VALUES (?, ?)").run(id, now + waitMs)

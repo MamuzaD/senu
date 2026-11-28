@@ -121,6 +121,7 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
   await client.connect(b)
   try {
     expect(client.getInstructions()).toContain("the reply to a question whose header says so")
+    expect(client.getInstructions()).toContain("Don't ask others to answer with send_message")
     const [first] = client.getInstructions()!.split("\n")
     expect(first!.length).toBeLessThan(250)
     expect(first).toContain("launch Claude or Codex sessions")
@@ -130,6 +131,9 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
     const { tools } = await client.listTools()
     expect(tools.find((t) => t.name === "launch_agent")?.description).toStartWith(
       "The way to get another Claude or Codex to do something: don't run their CLI",
+    )
+    expect(tools.find((t) => t.name === "send_message")?.description).toContain(
+      "Set reply_to to a question's message ID only when its header has a Reply to line",
     )
     expect(tools.map((t) => t.name)).toEqual([
       "search_threads",

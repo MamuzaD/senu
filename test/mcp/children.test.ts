@@ -981,8 +981,7 @@ async function askChild({
          store.recordRequest(asked.message_id)
          const group = process.env.GROUP
          const second = group && await store.send("codex-work:parent", "claude-work:child",
-           "another question?", undefined, async () => "ok")
-         if (second) store.recordRequest(second.message_id)
+           "another question?", undefined, async () => "ok", { request: true })
          const at = (ms) => new Date(Date.now() + ms).toISOString()
          const line = (type, content, ms, extra = {}) =>
            JSON.stringify({ type, sessionId: "child", cwd: "/w", timestamp: at(ms), message: { role: type, content, ...extra } })
