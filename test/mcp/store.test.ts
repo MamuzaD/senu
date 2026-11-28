@@ -4,6 +4,7 @@ import { statSync } from "node:fs"
 import { join } from "node:path"
 
 import { DeliveryUncertainError } from "~/mcp/delivery.ts"
+import { launchFor } from "~/mcp/send.ts"
 import { MessageStore, type Message } from "~/mcp/store.ts"
 
 import { cleanup, setup } from "../chats.ts"
@@ -425,6 +426,36 @@ test("uncertain submissions retain a correlation ID and accept a later reply", a
   }
 })
 
+test("an uncertain reply remains available to every question it answers", async () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "uncertain-reply.sqlite"))
+  try {
+    const deliver = async () => "handed over"
+    const first = await store.send(from, to, "first", undefined, deliver)
+    const second = await store.send(from, to, "second", undefined, deliver)
+    store.recordRequest(first.message_id)
+    store.recordRequest(second.message_id)
+    const reply = await store.send(
+      to,
+      from,
+      "done",
+      first.message_id,
+      () => Promise.reject(new DeliveryUncertainError("acknowledgement lost")),
+      { alsoAnswers: [second.message_id] },
+    )
+    expect(reply).toMatchObject({ uncertain: true })
+    expect(store.openRequests(from, 0)).toEqual([])
+    for (const question of [first, second]) {
+      expect(await store.waitForReply(question.message_id, from, profiles, 100)).toMatchObject({
+        timed_out: false,
+        reply: { message_id: reply.message_id, text: "done" },
+      })
+    }
+  } finally {
+    store.close()
+  }
+})
+
 test("a launch is found by its request key from another process and reports its reply", async () => {
   const { root } = setup()
   const path = join(root, "launches.sqlite")
@@ -444,6 +475,7 @@ test("a launch is found by its request key from another process and reports its 
     location: "s:2",
     message_id,
     state: "open" as const,
+    capped: 0,
   }
   const a = new MessageStore(path)
   a.launchMessage(message_id, parent, child, "do the task")
@@ -484,7 +516,7 @@ test("a launch is found by its request key from another process and reports its 
     expect(b.claimLaunch(other.launch_id)).toBe(true)
     expect(b.launchResult(other.launch_id, "claimed", "reported")).toBe(true)
     expect(b.launchesBy(parent)[0]!.replied).toBe(1)
-    expect(b.launchNudged(launch.launch_id)).toBe(true)
+    // Reported, so a stuck notice would be stale
     expect(b.launchNudged(launch.launch_id)).toBe(false)
   } finally {
     b.close()
@@ -507,14 +539,67 @@ test("a launched session finds its parent, and only its own newest launch", () =
     location: "s:2",
     message_id,
     state: "ready" as const,
+    capped: 1,
   })
   store.recordLaunch(launch("codex-work:child", "claude-work:first", "m1"))
   expect(store.launchOf("codex-work:child")).toMatchObject({
     parent: "claude-work:first",
     message_id: "m1",
+    capped: 1,
   })
   expect(store.launchOf("codex-work:other")).toBeUndefined()
   store.close()
+})
+
+test("an embedded Codex is held to its launch by its pane until its thread is known", () => {
+  const { root } = setup()
+  const path = join(root, "launch-in.sqlite")
+  const store = new MessageStore(path)
+  const db = new Database(path)
+  try {
+    const launch = (launch_id: string, capped: number, child: string | null = null) => ({
+      launch_id,
+      request_key: null,
+      parent: "claude-work:parent",
+      child,
+      agent: "codex" as const,
+      profile: "codex-work",
+      cwd: "/work",
+      mux: "rex",
+      pane_id: `s/${launch_id}`,
+      location: "s:2",
+      message_id: null,
+      state: "open" as const,
+      capped,
+    })
+    store.recordLaunch(launch("embedded", 1))
+    const child = { profile: "codex-work", sessionId: "unknown" }
+    expect(launchFor(store, child, "s/embedded", "rex")).toMatchObject({
+      launch_id: "embedded",
+      parent: "claude-work:parent",
+      capped: 1,
+    })
+    expect(launchFor(store, child, "s/embedded", "tmux")).toBeUndefined()
+    expect(launchFor(store, { ...child, profile: "codex-personal" }, "s/embedded", "rex")).toBe(
+      undefined,
+    )
+    expect(launchFor(store, child, "s/other", "rex")).toBeUndefined()
+    expect(launchFor(store, child, undefined, "rex")).toBeUndefined()
+    // A launch seen exiting no longer owns whatever runs in its pane
+    store.launchUpdate("embedded", "exited")
+    expect(launchFor(store, child, "s/embedded", "rex")).toBeUndefined()
+
+    // Age never lifts a cap: only uncapped launches are forgotten after a week
+    store.recordLaunch(launch("old-capped", 1, "codex-work:capped"))
+    store.recordLaunch(launch("old-free", 0, "codex-work:free"))
+    db.query("UPDATE launches SET created_at = 0").run()
+    store.recordLaunch(launch("new", 0, "codex-work:new"))
+    expect(store.launchOf("codex-work:capped")?.capped).toBe(1)
+    expect(store.launchOf("codex-work:free")).toBeUndefined()
+  } finally {
+    db.close()
+    store.close()
+  }
 })
 
 test("a request, delivered or maybe, stays open until it's answered or claimed, and is claimed once", async () => {
@@ -542,12 +627,62 @@ test("a request, delivered or maybe, stays open until it's answered or claimed, 
   expect(open[0]).toMatchObject({ to: "codex-work:b" })
   store.closeRequest(unsure.message_id, "replied")
   expect(store.openRequests("codex-work:b", 0)).toEqual([])
-  expect(store.claimRequest(asked.message_id)).toBe(true)
-  expect(store.claimRequest(asked.message_id)).toBe(false)
+  expect(store.claimRequests([asked.message_id])).toBe(true)
+  expect(store.claimRequests([asked.message_id])).toBe(false)
   expect(store.openRequests("claude-work:a", 0)).toEqual([])
   // A server that died mid-reply loses its claim once it's stale
-  expect(store.claimRequest(asked.message_id, Date.now() + 61_000)).toBe(true)
+  expect(store.claimRequests([asked.message_id, "missing"])).toBe(false)
+  expect(store.claimRequests([asked.message_id], Date.now() + 61_000)).toBe(true)
   store.closeRequest(asked.message_id, "replied")
-  expect(store.claimRequest(asked.message_id)).toBe(false)
+  expect(store.claimRequests([asked.message_id])).toBe(false)
   store.close()
+})
+
+test("a stuck notice is held while the parent waits, and dropped once the result is in", async () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "nudge.sqlite"))
+  const parent = "claude-work:parent"
+  const child = "claude-work:child"
+  const launch = (message_id: string) => {
+    const l = {
+      launch_id: crypto.randomUUID(),
+      request_key: null,
+      parent,
+      child,
+      agent: "claude" as const,
+      profile: "claude-work",
+      cwd: "/work",
+      mux: "rex",
+      pane_id: "s/b",
+      location: "s:2",
+      message_id,
+      state: "ready" as const,
+      capped: 1,
+    }
+    store.launchMessage(message_id, parent, child, "do the task", Date.now() + 60_000)
+    store.launchStatus(message_id, "delivered")
+    store.recordLaunch(l)
+    return l
+  }
+  try {
+    const once = launch(crypto.randomUUID())
+    expect(store.launchNudged(once.launch_id)).toBe(true)
+    expect(store.launchNudged(once.launch_id)).toBe(false)
+    store.endWait(once.message_id, Date.now() + 60_000)
+    const waited = launch(crypto.randomUUID())
+    expect(store.awaiting(parent, child)).toBe(true)
+    expect(store.awaiting(child, parent)).toBe(false)
+    expect(store.awaiting(parent, child, Date.now() + 61_000)).toBe(false)
+    store.endWait(waited.message_id, Date.now() + 60_000)
+    expect(store.awaiting(parent, child)).toBe(false)
+    // A reply to the launch, even one only offered to a wait, makes the notice stale
+    await store.send(child, parent, "done", waited.message_id, async () => "handed")
+    expect(store.launchNudged(waited.launch_id)).toBe(false)
+    const claimed = launch(crypto.randomUUID())
+    store.endWait(claimed.message_id, Date.now() + 60_000)
+    expect(store.claimLaunch(claimed.launch_id)).toBe(true)
+    expect(store.launchNudged(claimed.launch_id)).toBe(false)
+  } finally {
+    store.close()
+  }
 })

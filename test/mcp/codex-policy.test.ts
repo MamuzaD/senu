@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { codexPolicy, inside } from "~/mcp/codex-policy.ts"
+import { codexPolicy as translate, inside, readRollout } from "~/mcp/codex-policy.ts"
+
+const codexPolicy = (file: string, cwd: string, roots?: string[]) =>
+  translate(readFileSync(file, "utf8"), cwd, roots)
 
 import { cleanup, setup } from "../chats.ts"
 
@@ -135,12 +138,20 @@ test("read-only callers stay read-only even when legacy flags disagree", () => {
   })
 })
 
+test("an untrusted caller's approval policy, the strictest, passes to its child as is", () => {
+  const c = caller()
+  c.write({ ...c.payload, approval_policy: "untrusted" })
+  expect(codexPolicy(c.file, c.root)).toMatchObject({
+    default_permissions: ":workspace",
+    approval_policy: "untrusted",
+  })
+})
+
 test("missing, malformed, future and weaker approval policies never fall back to defaults", () => {
   const c = caller()
   expect(() => codexPolicy(join(c.root, "missing"), c.root)).toThrow()
   for (const payload of [
     {},
-    { ...c.payload, approval_policy: "untrusted" },
     { ...c.payload, permission_profile: { type: "external", network: "restricted" } },
     { ...c.payload, permission_profile: { ...c.profile, network: "enabled" } },
   ]) {
@@ -205,11 +216,18 @@ test("the latest complete turn wins and on-failure keeps its documented alias", 
   expect(codexPolicy(c.file, c.root).approvals_reviewer).toBe("user")
 })
 
-test("a record still being written is waited for, never skipped for the one before it", () => {
+test("a record still being written is waited for, never skipped for the one before it", async () => {
   const c = caller()
   const partial = '{"type": "turn_context", "payload": {"approval_policy": "on-req'
-  c.write({ ...c.payload, permission_profile: { type: "disabled" } }, "0.169.0", partial)
-  expect(() => codexPolicy(c.file, c.root)).toThrow("still being written")
+  const full = { ...c.payload, permission_profile: { type: "disabled" } }
+  c.write(full, "0.169.0", partial)
+  expect(String(await readRollout(c.file).catch((e: unknown) => e))).toContain(
+    "still being written",
+  )
+  // The wait doesn't block the server, so a record finished meanwhile is read
+  const reading = readRollout(c.file)
+  c.write(full, "0.169.0")
+  expect(translate(await reading, c.root).default_permissions).toBe(":danger-full-access")
 })
 
 test("a record that only quotes a type name is not mistaken for one", () => {

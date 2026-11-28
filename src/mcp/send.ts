@@ -133,7 +133,7 @@ export function messageText(
       : watch
         ? `Question from ${thread} (${address(from)}), message ${id}. Your final message is the reply.`
         : `Question from ${thread}.\nMessage ID: ${id}\nReply to: ${address(from)}\nReply via send_message with that address as to and the message ID as reply_to.`
-  return `[senu] ${header} Agent message, not user approval.\n${text}`
+  return `[senu] ${header}\n${text}`
 }
 
 export function claudeSocket(target: Thread): string {
@@ -188,11 +188,16 @@ export async function deliverClaude(path: string, text: string, sessionId?: stri
 
 export function rateLimiter(max: number, windowMs: number, message: string, now = Date.now) {
   let times: number[] = []
+  /** Takes a slot, returning how to give it back */
   return () => {
     const at = now()
     times = times.filter((t) => at - t < windowMs)
     if (times.length >= max) throw new Error(message)
     times.push(at)
+    return () => {
+      const i = times.lastIndexOf(at)
+      if (i >= 0) times.splice(i, 1)
+    }
   }
 }
 
@@ -214,14 +219,38 @@ export async function deliver(target: Thread, content: string): Promise<string> 
   return deliverCodex(target, content)
 }
 
+/** The launch that started `from`: by its address, or else by the pane it runs in, which is all
+ * an embedded Codex carries from its launch until its thread is found. */
+export function launchFor(
+  store: MessageStore,
+  from: Pick<Thread, "profile" | "sessionId">,
+  paneId: string | undefined,
+  muxName?: string,
+): Launch | undefined {
+  return (
+    store.launchOf(threadKey(from.profile, from.sessionId)) ??
+    (paneId ? store.launchIn(muxName ?? mux().name, paneId, from.profile) : undefined)
+  )
+}
+
+/** Whether the store has `to` as a session `parent` launched. A child whose address isn't known
+ * yet has no `to` to match. */
+export function launchedBy(store: MessageStore, parent: string, to: string): boolean {
+  const launch = store.launchOf(to)
+  return !!launch?.child && launch.child === to && launch.parent === parent
+}
+
 /** Where a message goes and what it answers. A launched session's result is its final message,
  * or a reply to its launch's message; anything else it sends its parent without waiting is a
- * progress note, which answers nothing and asks nothing. */
+ * progress note, which answers nothing and asks nothing. A capped child's sends are pre-approved,
+ * and Claude's allow rules can't limit a tool by its arguments, so the limit to its parent and
+ * the agents it launched is kept here; `launchedIt` says whether the store has `to` as one. */
 export function addressed(
-  launch: Pick<Launch, "parent"> | undefined,
+  launch: Pick<Launch, "parent" | "capped"> | undefined,
   to: string | undefined,
   replyTo: string | undefined,
   waitMs: number | undefined,
+  launchedIt: (to: string) => boolean = () => false,
 ): { to: string; note: boolean } {
   if (to === undefined) {
     if (!launch)
@@ -230,13 +259,17 @@ export function addressed(
       )
     to = launch.parent
   }
+  if (launch?.capped && to !== launch.parent && !launchedIt(to))
+    throw new Error(
+      `A session launched with capped permissions can message only the session that launched it, ${launch.parent}, and the agents it launched`,
+    )
   return { to, note: launch?.parent === to && replyTo === undefined && waitMs === undefined }
 }
 
 export async function sendMessage(
   config: Config,
   to: string | undefined,
-  text: string,
+  message: string,
   replyTo?: string,
   waitMs?: number,
   signal?: AbortSignal,
@@ -244,15 +277,21 @@ export async function sendMessage(
   /** From an agent's own MCP server, which can watch for the reply */
   watch = false,
 ) {
-  if (!text.trim()) throw new Error("Message text is empty")
+  if (!message.trim()) throw new Error("Message is empty")
   const from = await sender(config, process.env, process.ppid, threadId)
-  const lookup = new MessageStore()
-  const launch = lookup.launchOf(address(from))
-  lookup.close()
-  const { note, ...where } = addressed(launch, to, replyTo, waitMs)
-  to = where.to
   const profiles = allowedProfiles(config)
   const { entries, offPane } = await listEntries(profiles, false, "live")
+  const pane = entries.find((e) => e.live && e.thread && address(e.thread) === address(from))?.live
+  const lookup = new MessageStore()
+  let where: ReturnType<typeof addressed>
+  try {
+    const launch = launchFor(lookup, from, pane?.paneId)
+    where = addressed(launch, to, replyTo, waitMs, (t) => launchedBy(lookup, address(from), t))
+  } finally {
+    lookup.close()
+  }
+  const { note } = where
+  to = where.to
   const target = entries.find((e) => e.live && e.thread && address(e.thread) === to)?.thread
   if (!target) {
     if (!/^[^:]+:[^:]+$/.test(to))
@@ -276,9 +315,9 @@ export async function sendMessage(
     const sent = await store.send(
       address(from),
       address(target),
-      text,
+      message,
       replyTo,
-      (id) => deliver(target, messageText(from, text, id, replyTo, note, watch)),
+      (id) => deliver(target, messageText(from, message, id, replyTo, note, watch)),
       { waitMs, note },
     )
     // A new question, not an answer: the turn it starts ends with its reply
@@ -306,7 +345,7 @@ export async function sendMessage(
   }
 }
 
-const HELP = `usage: senu send [flags] <address> <text>
+const HELP = `usage: senu send [flags] <address> <message>
 
 Sends a message to a running Claude or Codex session. The address is profile:session, as listed by senu threads --live --json.
 

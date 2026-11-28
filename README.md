@@ -46,27 +46,37 @@ message each other, and launch new sessions in your tmux or Rex, then restart ru
 `launch_agent` usually returns a `message_id` for `wait_for_reply`; an embedded Codex launch, whose
 thread isn't known when it opens, returns none. A child gets only its task, and its final message
 when its turn ends is its result, delivered to the parent within seconds, or within about 30 seconds
-once the parent has asked for nothing new for 10 minutes. A
+once the parent has asked for nothing new for 10 minutes.
+With `wait_ms`, `launch_agent` waits that long in all for the child to be ready and then for its
+result, which it returns instead of delivering; after a timeout the result arrives as a message. A
 launched child can leave out `to` to send its parent a progress note or a question; neither is its
 result. A question sent with `send_message` is answered the same way: by the final message of the
-turn it starts. Readiness means the session can receive messages, not that its task is done. A
-child left waiting on you for an approval is reported once.
-A retry with the same `request_id` finds its launch again, including after the MCP server restarts.
+turn it starts. Without `wait_ms`, `launch_agent` waits only for readiness, which means the session
+can receive messages, not that its task is done. A child left waiting on you for an approval is
+reported once, after any wait on it ends, and not at all once its result is in.
+A retry with the same `request_id` finds its launch again, including after the MCP server restarts;
+when that launch can't be checked, as when its profile is no longer allowed, it fails and opens nothing.
 
 A child is held to what its caller may do. Unless the caller is unrestricted, a child's working
 directory must be inside one the caller works in. A Claude launched by Claude starts in the caller's
 permission mode. A Codex launched by Claude keeps its profile's defaults only when they are within
 that mode; otherwise it is limited to read-only or workspace writes. A Claude launched by Codex
-edits and asks you for the rest under a workspace sandbox, and can only plan under a read-only
-one. Across agents this is the nearest built-in setting, not identical confinement: Claude has no
-sandbox, and a Claude profile's own allow rules still apply.
+edits and asks you for the rest under a workspace sandbox, runs in auto mode when that sandbox
+also has automatic review ("Approve for me"), asks you before every edit and command when the
+caller's approval policy is untrusted, and can only plan under a read-only one. Across agents this is the nearest built-in setting, not identical confinement: Claude has no
+sandbox, and a Claude profile's own allow rules still apply. This is Senu matching settings, not
+isolation. It doesn't track Claude or Codex versions; a Codex policy Senu can't read fails before a
+terminal opens, and a newer agent may still treat a setting differently. A launched Claude may use
+`send_message` without asking, so unless its caller is unrestricted, a child can message only its
+caller and the agents it launched itself. That holds for an embedded Codex before Senu knows its
+thread too.
 
 Codex launches use the profile's shared daemon and keep native terminal titles. When the daemon is
 unavailable, a Codex launched by Claude runs its own server instead. Codex-to-Codex launches support
 Codex's built-in read-only, workspace, and full-access policies and, below full access, require the
 caller's working directory. A Codex child starts under its
-caller's own settings, and a thread Codex starts with more access than the caller has is discarded.
-Custom restrictions and policies
+caller's own settings, including the untrusted approval policy, and a thread Codex starts with more
+access than the caller has is discarded. Custom restrictions and policies
 Senu cannot preserve are rejected before a terminal opens. Messages to daemon sessions arrive as
 tool output; embedded sessions keep Codex's native queue. An uncertain delivery includes its
 message ID so you can wait for a reply without resending.

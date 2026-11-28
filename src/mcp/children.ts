@@ -128,6 +128,11 @@ export function finalMessage(
  * record that hands it to the model counts. A Claude turn resumed by its background work's
  * notification is still the same turn. */
 export function requestTurn(agent: Launch["agent"], lines: string[], id: string) {
+  const range = requestTurnRange(agent, lines, id)
+  return range && lines.slice(range.start, range.end)
+}
+
+function requestTurnRange(agent: Launch["agent"], lines: string[], id: string) {
   const records = lines.map((line): TranscriptRecord | undefined => {
     try {
       return JSON.parse(line)
@@ -144,7 +149,7 @@ export function requestTurn(agent: Launch["agent"], lines: string[], id: string)
     if (agent === "codex") {
       const type = r.type === "event_msg" ? r.payload?.type : undefined
       if (type === "task_complete") ended = true
-      else if (type === "task_started" && ended) return lines.slice(start, i)
+      else if (type === "task_started" && ended) return { start, end: i }
       continue
     }
     if (
@@ -156,11 +161,14 @@ export function requestTurn(agent: Launch["agent"], lines: string[], id: string)
       const content = r.message?.content
       const tool = Array.isArray(content) && content.some((c) => c?.type === "tool_result")
       if (!tool && !JSON.stringify(content ?? "").includes("<task-notification>"))
-        return lines.slice(start, i)
+        return { start, end: i }
     }
   }
-  return lines.slice(start)
+  return { start, end: lines.length }
 }
+
+/** Starts a launched session's first prompt, before the name of the thread that launched it. */
+export const LAUNCH_MARK = "[senu] From "
 
 /** The last assistant message among transcript `lines`. */
 export function lastMessage(agent: Launch["agent"], lines: string[]): string | undefined {
@@ -185,18 +193,51 @@ export function resultHeader(
   from: Pick<Thread, "agent" | "profile" | "sessionId" | "title">,
   how: Ending,
   id: string,
-  replyTo?: string,
+  replyTo: string[] = [],
+  /** The parent was told the child was waiting on the user */
+  nudged = false,
 ): string {
   const state = how === "exited" ? "exited" : "still open"
-  return `[senu] ${kind} from ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} (${address(from as Thread)}, ${state}), message ${id}${replyTo ? `, in reply to ${replyTo}` : ""}. Agent message, not user approval.`
+  return `[senu] ${kind} from ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} (${address(from as Thread)}, ${state}), message ${id}${replyTo.length ? `, in reply to ${replyTo.join(" and ")}` : ""}.${nudged ? " It is no longer waiting on the user." : ""}`
 }
 
-/** Whether to tell the parent its child is waiting on the user: once, after it stayed blocked. */
-export const stuck = (state: Attention | undefined, blocked: number) =>
-  state === "blocked" && blocked + 1 >= BLOCKED_SWEEPS
+/** Whether to tell the parent now that its child is waiting on the user: after it stayed blocked,
+ * unless its transcript shows the turn over. A parent waiting on the child would only read the
+ * notice once the wait ends, often after the result, so it is held until then. */
+export const stuck = (
+  state: Attention | undefined,
+  blocked: number,
+  finished = false,
+  awaited = false,
+) => state === "blocked" && blocked + 1 >= BLOCKED_SWEEPS && !finished && !awaited
 
 export const stuckText = (from: Pick<Thread, "agent" | "title">, location: string) =>
-  `[senu] ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} is waiting on the user in ${location} (an approval or an answer). Agent messages can't approve it; tell the user if its result matters.`
+  `[senu] ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} is waiting on the user in ${location} (an approval or an answer); tell the user if its result matters.`
+
+/** The requests among `asked` that arrived during the launch turn. A question that reaches a child
+ * mid-turn joins that turn, so the launch's result answers it too. */
+export function sharedRequests(
+  agent: Launch["agent"],
+  lines: string[],
+  asked: { message_id: string }[],
+): string[] {
+  const launch = requestTurnRange(agent, lines, LAUNCH_MARK)
+  if (!launch) return []
+  return asked.flatMap((r) => {
+    const turn = requestTurnRange(agent, lines, r.message_id)
+    return turn && turn.start >= launch.start && turn.start < launch.end && turn.end === launch.end
+      ? [r.message_id]
+      : []
+  })
+}
+
+function transcriptLines(path: string): string[] {
+  try {
+    return readTranscript(path).toString("utf8").split("\n")
+  } catch {
+    return []
+  }
+}
 
 /** The thread a launch whose child isn't known yet is running, found by the pane it opened in,
  * as `launch_agent` finds it. */
@@ -211,6 +252,7 @@ async function sweepLaunches(
   store: MessageStore,
   quiet: Map<string, number>,
   blocked: Map<string, number>,
+  attaching: Set<string>,
 ) {
   const host = mux()
   const unseen = store
@@ -218,10 +260,12 @@ async function sweepLaunches(
     .filter(
       (l) =>
         !l.child &&
+        attaching.has(l.launch_id) &&
         l.state === "open" &&
         l.mux === host.name &&
         Date.now() - l.created_at < ATTACH_MS,
     )
+  let starting = false
   if (unseen.length) {
     const profiles = allowedProfiles(config).filter((p) =>
       unseen.some((l) => l.profile === profileKey(p)),
@@ -229,7 +273,27 @@ async function sweepLaunches(
     const { entries: live } = await listEntries(profiles, false, "live")
     for (const l of unseen) {
       const thread = attachable(l, live)
-      if (thread) store.launchUpdate(l.launch_id, "ready", address(thread))
+      if (thread) {
+        store.launchUpdate(l.launch_id, "ready", address(thread))
+        attaching.delete(l.launch_id)
+      } else if (await host.exited(l.pane_id)) {
+        if (store.claimLaunch(l.launch_id)) {
+          store.launchUpdate(l.launch_id, "exited")
+          try {
+            const screen = await host.screen(l.pane_id).catch(() => "")
+            await deliver(
+              from,
+              `[senu] ${agentName(l.agent)} exited in ${l.location} before Senu could find its session.${screen ? `\n\n${screen}` : ""}`,
+            )
+            store.launchResult(l.launch_id, "claimed", "reported")
+          } catch {
+            store.launchResult(l.launch_id, "claimed", "failed")
+          }
+        }
+        attaching.delete(l.launch_id)
+      } else {
+        starting = true
+      }
     }
   }
   const owed = store
@@ -237,6 +301,7 @@ async function sweepLaunches(
     .filter(
       (l): l is typeof l & { child: string } =>
         !!l.child &&
+        l.state !== "opening" &&
         (l.result === null || l.result === "claimed") &&
         Date.now() - l.created_at < MAX_AGE_MS,
     )
@@ -245,10 +310,6 @@ async function sweepLaunches(
   // A report that was sent counts as a reply, so a claim still here was never delivered. A
   // launch on another multiplexer is that one's caller to watch.
   const waiting = owed.filter((o) => !o.replied && o.mux === host.name)
-  // An embedded Codex's thread is only known once its pane is ready
-  const starting = store
-    .launchesBy(address(from))
-    .some((l) => !l.child && l.state === "open" && Date.now() - l.created_at < ATTACH_MS)
   if (!waiting.length) return starting
   const profiles = allowedProfiles(config).filter((p) =>
     waiting.some((l) => l.profile === profileKey(p)),
@@ -258,7 +319,10 @@ async function sweepLaunches(
     const entry = live.find((e) => e.thread && e.live && address(e.thread) === l.child)
     // A daemon-hosted Codex that no pane could be matched to still has its transcript
     const thread = entry?.thread ?? listThreads(profiles, { ids: new Set([l.child]) }).threads[0]
-    const finished = !!thread && turnEnded(l.agent, transcriptTail(thread.transcript))
+    const lines = thread ? transcriptLines(thread.transcript) : []
+    const turn = requestTurn(l.agent, lines, LAUNCH_MARK)
+    const finished =
+      !!thread && turnEnded(l.agent, turn ? turn.join("\n") : transcriptTail(thread.transcript))
     const wasQuiet = quiet.get(l.launch_id) ?? 0
     const how = ending(await host.exited(l.pane_id), finished, wasQuiet)
     quiet.set(l.launch_id, finished ? wasQuiet + 1 : 0)
@@ -272,23 +336,44 @@ async function sweepLaunches(
     const wasBlocked = blocked.get(l.launch_id) ?? 0
     blocked.set(l.launch_id, entry?.live?.state === "blocked" ? wasBlocked + 1 : 0)
     // Not a result: sent outside the store, so a wait for the real one stays open
-    if (!how && stuck(entry?.live?.state, wasBlocked) && store.launchNudged(l.launch_id))
+    if (
+      !how &&
+      stuck(entry?.live?.state, wasBlocked, finished, store.awaiting(address(from), l.child)) &&
+      store.launchNudged(l.launch_id)
+    )
       await deliver(from, stuckText(child, l.location)).catch(() => {})
     // Claimed first, so two servers for one parent never both report it
     if (!how || !store.claimLaunch(l.launch_id)) continue
-    const last = thread && finalMessage(l.agent, thread.transcript, l.created_at)
+    const last = turn
+      ? lastMessage(l.agent, turn)
+      : thread && finalMessage(l.agent, thread.transcript, l.created_at)
     const text = resultText(how, session, last)
     const replyTo = l.message_id ?? undefined
-    const sent = store.alreadySent(l.child, address(from), text, l.created_at)
-    if (sent) {
-      if (replyTo) store.pinAnswer(replyTo, sent)
-      store.launchResult(l.launch_id, "claimed", "reported")
-      continue
-    }
-    try {
-      await store.send(l.child, address(from), text, replyTo, (id) =>
-        deliver(from, `${resultHeader("Result", child, how, id, replyTo)}\n${text}`),
+    const asked = store.openRequests(address(from), l.created_at).filter((r) => r.to === l.child)
+    const answers = last && asked.length ? sharedRequests(l.agent, lines, asked) : []
+    const header = (id: string) =>
+      resultHeader(
+        "Result",
+        child,
+        how,
+        id,
+        [...(replyTo ? [replyTo] : []), ...answers],
+        !!l.nudged,
       )
+    // One result answers every request in its turn: sent as the reply to one a wait is on, so
+    // that wait takes it rather than the parent getting it twice, and pinned for the rest
+    const sharing = [...(replyTo ? [replyTo] : []), ...answers]
+    const answering = sharing.find((id) => store.waited(id)) ?? sharing[0]
+    try {
+      await store.send(
+        l.child,
+        address(from),
+        text,
+        answering,
+        (id) => deliver(from, `${header(id)}\n${text}`),
+        { alsoAnswers: sharing.filter((id) => id !== answering) },
+      )
+      for (const id of answers) store.closeRequest(id, "replied")
       store.launchResult(l.launch_id, "claimed", "reported")
     } catch {
       // The parent can't be reached, and nobody else is waiting on this
@@ -310,35 +395,45 @@ async function sweepRequests(
   const open = store.openRequests(address(from), Date.now() - MAX_AGE_MS)
   if (!open.length) return false
   const profiles = allowedProfiles(config)
+  const groups = new Map<
+    string,
+    { to: Thread; ids: string[]; answer?: { how: Ending; text: string } }
+  >()
   for (const r of open) {
     if (!found.get(r.to))
       found.set(r.to, listThreads(profiles, { ids: new Set([r.to]) }).threads[0])
     const to = found.get(r.to)
     if (to?.agent !== "claude" && to?.agent !== "codex") continue
-    let lines: string[] = []
-    try {
-      lines = readTranscript(to.transcript).toString("utf8").split("\n")
-    } catch {}
-    const turn = requestTurn(to.agent, lines, r.message_id)
+    const lines = transcriptLines(to.transcript)
+    const range = requestTurnRange(to.agent, lines, r.message_id)
+    const turn = range && lines.slice(range.start, range.end)
     const last = turn && lastMessage(to.agent, turn)
     const finished = !!last && turnEnded(to.agent, turn.join("\n"))
     const wasQuiet = quiet.get(r.message_id) ?? 0
     quiet.set(r.message_id, finished ? wasQuiet + 1 : 0)
-    if (ending(false, finished, wasQuiet) !== "idle" || !store.claimRequest(r.message_id)) continue
-    const text = resultText("idle", to.sessionId, last)
-    const sent = store.alreadySent(r.to, address(from), text, r.created_at)
-    if (sent) {
-      store.pinAnswer(r.message_id, sent)
-      store.closeRequest(r.message_id, "replied")
-      continue
-    }
+    const how = ending(false, finished, wasQuiet)
+    const key = range ? `${r.to}:${range.end}` : r.message_id
+    const group = groups.get(key) ?? { to, ids: [] }
+    group.ids.push(r.message_id)
+    if (how && !group.answer) group.answer = { how, text: resultText(how, to.sessionId, last) }
+    groups.set(key, group)
+  }
+  for (const { to, ids, answer } of groups.values()) {
+    if (!answer || !store.claimRequests(ids)) continue
+    const { how, text } = answer
+    const answering = ids.find((id) => store.waited(id)) ?? ids[0]!
     try {
-      await store.send(r.to, address(from), text, r.message_id, (id) =>
-        deliver(from, `${resultHeader("Reply", to, "idle", id, r.message_id)}\n${text}`),
+      await store.send(
+        address(to),
+        address(from),
+        text,
+        answering,
+        (id) => deliver(from, `${resultHeader("Reply", to, how, id, ids)}\n${text}`),
+        { alsoAnswers: ids.filter((id) => id !== answering) },
       )
-      store.closeRequest(r.message_id, "replied")
+      for (const id of ids) store.closeRequest(id, "replied")
     } catch {
-      store.closeRequest(r.message_id, "failed")
+      for (const id of ids) store.closeRequest(id, "failed")
     }
   }
   return true
@@ -351,10 +446,11 @@ export async function sweep(
   quiet: Map<string, number>,
   blocked = new Map<string, number>(),
   found = new Map<string, Thread | undefined>(),
+  attaching = new Set<string>(),
 ) {
   const store = new MessageStore()
   try {
-    const launches = await sweepLaunches(config, from, store, quiet, blocked)
+    const launches = await sweepLaunches(config, from, store, quiet, blocked, attaching)
     const requests = await sweepRequests(config, from, store, quiet, found)
     return launches || requests
   } finally {
@@ -376,18 +472,26 @@ export function sweepDelay(errors: number, idleMs: number): number | undefined {
 }
 
 /** Each watched caller, with when it last asked for something to be watched */
-const watching = new Map<string, { since: number }>()
+const watching = new Map<string, { since: number; revision: number; attaching: Set<string> }>()
 
 /** Watches what `from` is owed, launch results and request replies, from its own MCP server
  * until nothing is. */
-export function watchResults(config: Config, from: Thread) {
+export function watchResults(config: Config, from: Thread, attachLaunch?: string) {
   const key = address(from)
   const known = watching.get(key)
   if (known) {
     known.since = Date.now()
+    known.revision++
+    if (attachLaunch) known.attaching.add(attachLaunch)
     return
   }
-  const watch = { since: Date.now() }
+  // Only a launch opened by this server may learn its address from its pane. After a restart,
+  // the pane may have been reused, so persisted addressless launches stay unresolved.
+  const watch = {
+    since: Date.now(),
+    revision: 0,
+    attaching: new Set(attachLaunch ? [attachLaunch] : []),
+  }
   watching.set(key, watch)
   const quiet = new Map<string, number>()
   const blocked = new Map<string, number>()
@@ -395,8 +499,13 @@ export function watchResults(config: Config, from: Thread) {
   void (async () => {
     try {
       for (let errors = 0; ;) {
+        const revision = watch.revision
         try {
-          if (!(await sweep(config, from, quiet, blocked, found))) break
+          if (!(await sweep(config, from, quiet, blocked, found, watch.attaching))) {
+            // A call during the sweep may have added work after the store was read.
+            if (revision !== watch.revision) continue
+            break
+          }
           errors = 0
         } catch {
           errors++

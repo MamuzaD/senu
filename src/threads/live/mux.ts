@@ -39,6 +39,7 @@ export interface Mux {
 }
 
 export interface Spawned {
+  /** Empty when the window opened but the multiplexer didn't say which it is */
   paneId: string
   location: string
 }

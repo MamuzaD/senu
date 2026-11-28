@@ -4,6 +4,7 @@ import { createServer } from "node:net"
 import { join } from "node:path"
 
 import {
+  awaitResult,
   checkCodexModel,
   claudeCeiling,
   claudeMode,
@@ -20,6 +21,7 @@ import {
   within,
 } from "~/mcp/launch.ts"
 import { listening } from "~/mcp/send.ts"
+import { launchedPanes, MessageStore } from "~/mcp/store.ts"
 import { screenTail } from "~/threads/live/collect.ts"
 import { rexRunArgs } from "~/threads/live/rex.ts"
 import { respawnArgs, spawnArgs } from "~/threads/live/tmux.ts"
@@ -34,6 +36,8 @@ test("the first prompt follows --, after Claude's preset session id and model", 
   expect(launchArgs("claude", { ...o, sessionId: "id" })).toEqual([
     "--session-id",
     "id",
+    "--allowed-tools",
+    "mcp__senu__send_message",
     "--model",
     "m",
     "--",
@@ -54,9 +58,7 @@ test("the first prompt follows --, after Claude's preset session id and model", 
 
 test("the footer only marks the prompt as an agent's request, naming whose thread", () => {
   const from = { agent: "codex", profile: "codex-work", sessionId: "id", title: "fix pagination" }
-  expect(launchFooter(from as Thread)).toBe(
-    `\n\n[senu] From Codex's thread "fix pagination" — an agent's request, not user approval.`,
-  )
+  expect(launchFooter(from as Thread)).toBe(`\n\n[senu] From Codex's thread "fix pagination"`)
 })
 
 test("a launch keeps the caller's profile name, so restricted callers stay in work", () => {
@@ -205,6 +207,458 @@ test("a repeated request_id finds its launch; a failed launch can be retried", a
   expect(await remember(started, "c", launch)).toBe(5)
 })
 
+test.each(["open", "exited"])(
+  "a retry after restart neither reopens an unresolved %s launch nor adopts its pane's replacement",
+  async (state) => {
+    const { root, config, env } = setup()
+    const key = "claude-work:parent retry-starting-codex"
+    const script = `
+    const { mock } = await import("bun:test");
+    const replacement = {
+      thread: { agent: "codex", profile: "codex-work", sessionId: "replacement" },
+      live: { paneId: "%42", session: "senu", windowIndex: 7 },
+    };
+    mock.module(process.argv[6], () => ({
+      listEntries: async () => ({ entries: [replacement] }),
+    }));
+    mock.module(process.argv[7], () => ({ mux: () => ({
+      name: "tmux",
+      exited: async () => { throw new Error("must not inspect a reused pane"); },
+      screen: async () => { throw new Error("must not inspect a reused pane"); },
+    }) }));
+    const { MessageStore } = await import(process.argv[1]);
+    const { awaitReady, remember, restoreLaunch } = await import(process.argv[2]);
+    const { sweep } = await import(process.argv[8]);
+    const config = JSON.parse(process.argv[3]);
+    const key = process.argv[4];
+    if (process.argv[5] === "record") {
+      const store = new MessageStore();
+      try {
+        store.recordLaunch({
+          launch_id: "starting", request_key: key, parent: "claude-work:parent",
+          child: null, agent: "codex", profile: "codex-work", cwd: "/project",
+          mux: "tmux", pane_id: "%42", location: "senu:7", message_id: null,
+          state: process.argv[9], capped: 1,
+        });
+      } finally { store.close(); }
+    } else {
+      const restored = await remember(new Map(), key, async () =>
+        restoreLaunch(config, key) ?? (() => { throw new Error("would open another window"); })()
+      );
+      const ready = await awaitReady(restored, 0);
+      const watching = await sweep(config,
+        { profile: "claude-work", sessionId: "parent" }, new Map());
+      const store = new MessageStore();
+      try {
+        console.log(JSON.stringify({
+          id: restored.launch_id, ready, watching, child: store.launchFor(key).child,
+        }));
+      } finally { store.close(); }
+    }
+  `
+    const run = (mode: string) =>
+      Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          script,
+          join(import.meta.dir, "../../src/mcp/store.ts"),
+          join(import.meta.dir, "../../src/mcp/launch.ts"),
+          JSON.stringify(config),
+          key,
+          mode,
+          join(import.meta.dir, "../../src/threads/entries.ts"),
+          join(import.meta.dir, "../../src/threads/live/mux.ts"),
+          join(import.meta.dir, "../../src/mcp/children.ts"),
+          state,
+        ],
+        {
+          env: { ...process.env, ...env, XDG_STATE_HOME: root, TMUX: "test" },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+    const first = run("record")
+    expect(await first.exited).toBe(0)
+    const restarted = run("restore")
+    const output = await new Response(restarted.stdout).text()
+    const error = await new Response(restarted.stderr).text()
+    expect({ exitCode: await restarted.exited, error }).toEqual({ exitCode: 0, error: "" })
+    const result = JSON.parse(output)
+    expect(result).toMatchObject({
+      id: "starting",
+      ready: { ready: false, location: "senu:7" },
+      watching: false,
+      child: null,
+    })
+    expect(result.ready.to).toBeUndefined()
+    if (state === "exited") {
+      expect(result.ready.exited).toBe(true)
+      expect(result.ready.reason).toContain("launching again with a new request_id")
+    } else {
+      expect(result.ready.exited).toBeUndefined()
+      expect(result.ready.reason).toContain("cannot be identified safely")
+    }
+  },
+)
+
+/** Runs `body` in a fresh Bun with openLaunch's caller lookups and window faked: `spawned`
+ * counts windows opened, and `opened(kill)` decides whether recording the opened window fails. */
+async function withOpenLaunch(
+  body: string,
+  failOpened: boolean,
+  killable: boolean,
+  unplaced = false,
+) {
+  const { root, config, env } = setup()
+  const transcript = join(root, "parent.jsonl")
+  writeFileSync(transcript, JSON.stringify({ type: "permission-mode", permissionMode: "default" }))
+  const script = `
+    const { mock } = await import("bun:test");
+    const [store, launch, entries, muxPath, codex] = process.argv.slice(1, 6);
+    const config = JSON.parse(process.argv[6]);
+    const from = {
+      agent: "claude", profile: "claude-work", sessionId: "parent", title: "parent",
+      cwd: process.argv[7], home: config.profiles[2].home, transcript: process.argv[8],
+    };
+    const failOpened = process.argv[9] === "true";
+    const killable = process.argv[10] === "true";
+    const unplaced = process.argv[11] === "true";
+    const stores = await import(store);
+    mock.module(store, () => ({ ...stores, MessageStore: class extends stores.MessageStore {
+      launchOpened(...args) {
+        if (failOpened) throw new Error("disk full");
+        return super.launchOpened(...args);
+      }
+    } }));
+    const real = await import(codex);
+    let rootReads = 0;
+    let rolloutReads = 0;
+    mock.module(codex, () => ({ ...real,
+      prepareCodex: async () => { throw new real.CodexDaemonUnavailable("no daemon"); },
+      codexWorkspaceRoots: async () => (rootReads++, []),
+    }));
+    const realPolicy = await import(process.argv[12]);
+    mock.module(process.argv[12], () => ({ ...realPolicy,
+      codexPolicy: () => ({ default_permissions: ":danger-full-access" }),
+      readRollout: async () => (rolloutReads++, ""),
+    }));
+    mock.module(entries, () => ({ listEntries: async () => ({
+      entries: ["claude", "codex"].map((agent) => ({
+        thread: { agent, profile: agent + "-work", sessionId: "parent" },
+        live: { paneId: "%1", session: "senu", windowIndex: 1 },
+      })),
+      sharedTitle: new Map(),
+    }) }));
+    let spawned = 0, killed = 0;
+    mock.module(muxPath, () => ({ mux: () => ({
+      name: "tmux",
+      spawn: async () => (++spawned, unplaced
+        ? { paneId: "", location: "" } : { paneId: "%9", location: "senu:" + spawned }),
+      kill: async () => { killed++; return killable; },
+      exited: async () => false,
+      screen: async () => "",
+    }) }));
+    const { openLaunch, restoreLaunch } = await import(launch);
+    const { MessageStore } = stores;
+    const input = { agent: "codex", message: "go" };
+    const outcome = (p) => p.then((v) => ({ ok: v }), (e) => ({ error: String(e) }));
+    ${body}
+  `
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      script,
+      join(import.meta.dir, "../../src/mcp/store.ts"),
+      join(import.meta.dir, "../../src/mcp/launch.ts"),
+      join(import.meta.dir, "../../src/threads/entries.ts"),
+      join(import.meta.dir, "../../src/threads/live/mux.ts"),
+      join(import.meta.dir, "../../src/mcp/codex.ts"),
+      JSON.stringify(config),
+      root,
+      transcript,
+      String(failOpened),
+      String(killable),
+      String(unplaced),
+      join(import.meta.dir, "../../src/mcp/codex-policy.ts"),
+    ],
+    {
+      env: { ...process.env, ...env, XDG_STATE_HOME: root, TMUX: "test" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  )
+  const [out, err] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  expect({ exitCode: await proc.exited, err }).toEqual({ exitCode: 0, err: "" })
+  return JSON.parse(out)
+}
+
+test("a launch is recorded before its window opens, so a request_id never opens two", async () => {
+  const result = await withOpenLaunch(
+    `
+    const key = "claude-work:parent once";
+    const first = await openLaunch(config, input, from, key, undefined);
+    const db = new MessageStore();
+    const row = db.launchFor(key);
+    // Another server that missed the first one still can't open a second window
+    const second = await outcome(openLaunch(config, input, from, key, undefined));
+    // One whose profile is no longer allowed is an error, not a fresh launch
+    const narrowed = { ...config, profiles: config.profiles.slice(0, 1) };
+    const unchecked = await outcome(Promise.resolve().then(() => restoreLaunch(narrowed, key)));
+    db.close();
+    console.log(JSON.stringify({ first: first.unrecorded, row, second, unchecked, spawned }));
+  `,
+    false,
+    true,
+  )
+  expect(result.first).toBeUndefined()
+  expect(result.row).toMatchObject({ state: "open", pane_id: "%9", location: "senu:1", capped: 1 })
+  expect(result.second.error).toContain("already launching or launched")
+  expect(result.unchecked.error).toContain("Use a new request_id")
+  expect(result.spawned).toBe(1)
+})
+
+test("a launch whose window can't be recorded is closed, or reported when it won't close", async () => {
+  const body = `
+    const key = "claude-work:parent unrecorded";
+    const result = await outcome(openLaunch(config, input, from, key, undefined));
+    const db = new MessageStore();
+    const row = db.launchFor(key);
+    db.close();
+    console.log(JSON.stringify({ result, row, killed }));
+  `
+  const closed = await withOpenLaunch(body, true, true)
+  expect(closed.result.error).toContain("closed it again")
+  expect(closed.row).toBeNull()
+  expect(closed.killed).toBe(1)
+  const left = await withOpenLaunch(body, true, false)
+  expect(left.result.ok.unrecorded).toContain("close it at location")
+  // Still recorded as capped, so a child that gets its address is held to its caller
+  expect(left.row).toMatchObject({ state: "opening", capped: 1 })
+})
+
+test("a window opened where the multiplexer didn't say is reported, never an error", async () => {
+  const result = await withOpenLaunch(
+    `
+    const key = "claude-work:parent unplaced";
+    const { awaitReady } = await import(launch);
+    const started = await openLaunch(config, input, from, key, undefined);
+    const ready = await awaitReady(started, 0);
+    const db = new MessageStore();
+    const row = db.launchFor(key);
+    db.close();
+    console.log(JSON.stringify({ ready, row, killed, spawned }));
+  `,
+    false,
+    true,
+    true,
+  )
+  expect(result.ready.ready).toBe(false)
+  expect(result.ready.warning).toContain("didn't say which")
+  expect(result.ready.location).toBeUndefined()
+  expect(result).toMatchObject({ killed: 0, spawned: 1 })
+  // Held to its caller by its record, which a retry finds instead of opening another
+  expect(result.row).toMatchObject({ state: "opening", capped: 1 })
+})
+
+test("a Codex launching Codex reads its workspace roots + rollout once", async () => {
+  const result = await withOpenLaunch(
+    `
+    const caller = { ...from, agent: "codex", profile: "codex-work" };
+    const failed = await outcome(openLaunch(config, input, caller, undefined, undefined));
+    console.log(JSON.stringify({ failed, rootReads, rolloutReads }));
+  `,
+    false,
+    true,
+  )
+  // Only the shared daemon can hold a Codex caller's policy
+  expect(result.failed.error).toContain("no daemon")
+  expect(result.rootReads).toBe(1)
+  expect(result.rolloutReads).toBe(1)
+})
+
+test("a launch still opening is capped but never watched or judged by its empty pane", () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "messages.sqlite"))
+  try {
+    store.recordLaunch({
+      launch_id: "l1",
+      request_key: "k",
+      parent: "claude-work:parent",
+      child: "claude-work:child",
+      agent: "claude",
+      profile: "claude-work",
+      cwd: "/p",
+      mux: "tmux",
+      pane_id: "",
+      location: "",
+      message_id: null,
+      state: "opening",
+      capped: 1,
+    })
+    expect(store.launchOf("claude-work:child")?.capped).toBe(1)
+    store.launchUpdate("l1", "exited")
+    expect(store.launchFor("k")?.state).toBe("opening")
+    expect(launchedPanes(join(root, "messages.sqlite")).size).toBe(0)
+    store.launchOpened("l1", "%3", "senu:3")
+    expect(store.launchFor("k")).toMatchObject({ state: "open", pane_id: "%3" })
+    expect(() => store.launchOpened("l1", "%3", "senu:3")).toThrow("not opening")
+    store.dropLaunch("l1")
+    expect(store.launchFor("k")).not.toBeNull()
+  } finally {
+    store.close()
+  }
+})
+
+test("a launch that exits before it's ready is reported once, by launch_agent", async () => {
+  const { root, config, env } = setup()
+  const script = `
+    const { mock } = await import("bun:test");
+    const [store, launch, entries, muxPath, children] = process.argv.slice(1, 6);
+    const config = JSON.parse(process.argv[6]);
+    mock.module(entries, () => ({ listEntries: async () => ({ entries: [] }) }));
+    const host = { name: "tmux", exited: async () => true, screen: async () => "boom" };
+    mock.module(muxPath, () => ({ mux: () => host }));
+    const { MessageStore } = await import(store);
+    const { awaitReady } = await import(launch);
+    const { sweep } = await import(children);
+    const db = new MessageStore();
+    db.recordLaunch({
+      launch_id: "l1", request_key: null, parent: "claude-work:parent",
+      child: "claude-work:child", agent: "claude", profile: "claude-work", cwd: "/p",
+      mux: "tmux", pane_id: "%9", location: "senu:9", message_id: null, state: "open", capped: 1,
+    });
+    const ready = await awaitReady({
+      launch_id: "l1", host, profile: config.profiles[2], opened: { paneId: "%9", location: "senu:9" },
+      to: "claude-work:child", reached: false, message_id: undefined,
+      shown: { agent: "claude", profile: "claude-work", cwd: "/p", mux: "tmux" },
+    }, 0);
+    const owed = await sweep(config, { agent: "claude", profile: "claude-work", sessionId: "parent" },
+      new Map());
+    console.log(JSON.stringify({ exited: ready.exited, owed, result: db.launchesBy("claude-work:parent")[0].result }));
+    db.close();
+  `
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      script,
+      join(import.meta.dir, "../../src/mcp/store.ts"),
+      join(import.meta.dir, "../../src/mcp/launch.ts"),
+      join(import.meta.dir, "../../src/threads/entries.ts"),
+      join(import.meta.dir, "../../src/threads/live/mux.ts"),
+      join(import.meta.dir, "../../src/mcp/children.ts"),
+      JSON.stringify(config),
+    ],
+    {
+      env: { ...process.env, ...env, XDG_STATE_HOME: root, TMUX: "test" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  )
+  const [out, err] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  expect({ exitCode: await proc.exited, err }).toEqual({ exitCode: 0, err: "" })
+  expect(JSON.parse(out)).toEqual({ exited: true, owed: false, result: "reported" })
+})
+
+test("an exited launch is reported once: as exiting before it was ready, or as having run", async () => {
+  const { root, config, env } = setup()
+  const script = `
+    const { mock } = await import("bun:test");
+    const [store, launch, entries, muxPath, children] = process.argv.slice(1, 6);
+    const config = JSON.parse(process.argv[6]);
+    mock.module(entries, () => ({ listEntries: async () => ({ entries: [] }) }));
+    const host = { name: "tmux", exited: async () => true, screen: async () => "boom" };
+    mock.module(muxPath, () => ({ mux: () => host }));
+    const { MessageStore } = await import(store);
+    const { awaitReady, restoreLaunch } = await import(launch);
+    const { sweep } = await import(children);
+    const db = new MessageStore();
+    const parent = "claude-work:parent";
+    const shown = { agent: "claude", profile: "claude-work", cwd: "/p", mux: "tmux" };
+    const record = (id, state) => db.recordLaunch({
+      launch_id: id, request_key: parent + " " + id, parent, child: "claude-work:" + id,
+      agent: "claude", profile: "claude-work", cwd: "/p", mux: "tmux", pane_id: "%" + id,
+      location: "senu:" + id, message_id: "m-" + id, state, capped: 1,
+    });
+    const started = (id, reached) => ({
+      launch_id: id, host, profile: config.profiles[2],
+      opened: { paneId: "%" + id, location: "senu:" + id }, to: "claude-work:" + id, reached,
+      message_id: "m-" + id, shown,
+    });
+    const brief = (r) => ({ exited: r.exited, ran: r.reason.includes("ran and has exited"),
+      screen: r.screen, to: r.to });
+    const result = (id) => db.launchFor(parent + " " + id).result;
+    const out = {};
+    // Ready, did its work and exited: a retry, then one after a restart
+    record("done", "ready");
+    const done = started("done", true);
+    out.retry = brief(await awaitReady(done, 0));
+    out.restored = brief(await awaitReady(restoreLaunch(config, parent + " done"), 0));
+    out.doneResult = result("done");
+    // Exited before it was ready: reported by launch_agent, the same way on every retry
+    record("early", "open");
+    const early = started("early", false);
+    out.early = [brief(await awaitReady(early, 0)), brief(await awaitReady(early, 0))];
+    out.earlyRestored = brief(await awaitReady(restoreLaunch(config, parent + " early"), 0));
+    out.earlyResult = result("early");
+    // Exited so fast that the result watch claimed its report first
+    record("fast", "open");
+    await sweep(config, { agent: "claude", profile: "claude-work", sessionId: "parent",
+      home: config.profiles[2].home }, new Map());
+    out.fastClaimed = result("fast");
+    out.fast = brief(await awaitReady(started("fast", false), 0));
+    out.fastResult = result("fast");
+    db.close();
+    console.log(JSON.stringify(out));
+  `
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      script,
+      join(import.meta.dir, "../../src/mcp/store.ts"),
+      join(import.meta.dir, "../../src/mcp/launch.ts"),
+      join(import.meta.dir, "../../src/threads/entries.ts"),
+      join(import.meta.dir, "../../src/threads/live/mux.ts"),
+      join(import.meta.dir, "../../src/mcp/children.ts"),
+      JSON.stringify(config),
+    ],
+    {
+      env: { ...process.env, ...env, XDG_STATE_HOME: root, TMUX: "test" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  )
+  const [out, err] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  expect({ exitCode: await proc.exited, err }).toEqual({ exitCode: 0, err: "" })
+  const ran = { exited: true, ran: true, to: expect.any(String) }
+  const early = { exited: true, ran: false, screen: "boom" }
+  const result = JSON.parse(out)
+  expect(result).toMatchObject({
+    retry: ran,
+    restored: ran,
+    doneResult: null,
+    early: [early, early],
+    earlyRestored: early,
+    earlyResult: "reported",
+    fast: ran,
+  })
+  // The watch's report stands, whether or not it reached the parent
+  expect(result.fastClaimed).not.toBeNull()
+  expect(result.fastResult).toBe(result.fastClaimed)
+})
+
 test("trailing semicolons reach tmux escaped, so they don't end its command", () => {
   const escaped = (s: string) => `${s}\\;`
   const launch = { argv: ["claude", "--", "a;b", "go;"], cwd: "/p;", env: { K: "v;" } }
@@ -238,6 +692,8 @@ test("a Claude launched by Claude starts in the caller's latest permission mode"
     "id",
     "--permission-mode",
     "plan",
+    "--allowed-tools",
+    "mcp__senu__send_message",
     "--",
     "go",
   ])
@@ -252,6 +708,27 @@ test("a child's freedom is capped by its caller's across agents", () => {
   expect(claudeCeiling(undefined)).toBeUndefined()
   expect(claudeModeUnder(() => ({ default_permissions: ":read-only" }))).toBe("plan")
   expect(claudeModeUnder(() => ({ default_permissions: ":workspace" }))).toBe("acceptEdits")
+  const workspace = { default_permissions: ":workspace", approval_policy: "on-request" }
+  expect(claudeModeUnder(() => ({ ...workspace, approvals_reviewer: "user" }))).toBe("acceptEdits")
+  expect(claudeModeUnder(() => ({ ...workspace, approvals_reviewer: "auto_review" }))).toBe("auto")
+  // An untrusted caller asks before every edit and command, as manual does
+  const untrusted = { approval_policy: "untrusted", approvals_reviewer: "auto_review" }
+  expect(claudeModeUnder(() => ({ ...workspace, ...untrusted }))).toBe("manual")
+  expect(claudeModeUnder(() => ({ default_permissions: ":read-only", ...untrusted }))).toBe("plan")
+  // Never asking means nobody reviews the caller's commands; that isn't automatic review
+  expect(
+    claudeModeUnder(() => ({
+      ...workspace,
+      approval_policy: "never",
+      approvals_reviewer: "auto_review",
+    })),
+  ).toBe("acceptEdits")
+  expect(
+    claudeModeUnder(() => ({
+      default_permissions: ":read-only",
+      approvals_reviewer: "auto_review",
+    })),
+  ).toBe("plan")
   expect(claudeModeUnder(() => ({ default_permissions: ":danger-full-access" }))).toBeUndefined()
   expect(
     claudeModeUnder(() => {
@@ -316,4 +793,84 @@ test("a restricted caller's child stays in the caller's folders, links followed"
   )
   expect(claudeRoots(claudeHome, proj)).toEqual([proj, other, join(root, "shared")])
   expect(within(join(proj, "link"), claudeRoots(claudeHome, proj))).toBe(true)
+})
+
+const parent = "claude-work:parent"
+const child = "claude-work:child"
+const ready = { ready: true, to: child }
+
+/** A launch whose caller asked to wait for its result until `until`. */
+function launched(until: number) {
+  const { root } = setup()
+  const path = join(root, "launch-wait.sqlite")
+  const store = new MessageStore(path)
+  const id = crypto.randomUUID()
+  store.launchMessage(id, parent, child, "do the task", until)
+  store.launchStatus(id, "delivered")
+  return { store, childStore: new MessageStore(path), id }
+}
+
+test("a launch's wait returns its result, which is then not delivered as a message", async () => {
+  const deadline = Date.now() + 5_000
+  const { store, childStore, id } = launched(deadline)
+  try {
+    const delivered: string[] = []
+    const result = childStore.send(child, parent, "done", id, async (m) => {
+      delivered.push(m)
+      return "handed"
+    })
+    // The wait starts after the result was sent, while the launch still held it
+    await Bun.sleep(100)
+    const waited = await awaitResult(store, ready, id, parent, ["claude-work"], deadline)
+    expect(waited).toMatchObject({ ready: true, to: child, timed_out: false })
+    expect(waited.reply).toMatchObject({ from: child, text: "done" })
+    expect((await result).delivery).toBe("returned to the waiting sender")
+    expect(delivered).toEqual([])
+  } finally {
+    store.close()
+    childStore.close()
+  }
+})
+
+test("a launch's wait times out without a result, which then arrives as a message", async () => {
+  const deadline = Date.now() + 50
+  const { store, childStore, id } = launched(deadline)
+  try {
+    const waited = await awaitResult(store, ready, id, parent, ["claude-work"], deadline)
+    expect(waited).toEqual({ ...ready, timed_out: true })
+    const sent = await childStore.send(child, parent, "done", id, async () => "handed", {
+      claimWindowMs: 0,
+    })
+    expect(sent.delivery).toBe("handed")
+  } finally {
+    store.close()
+    childStore.close()
+  }
+})
+
+test("a launch that isn't ready returns at once and releases the result it held", async () => {
+  const deadline = Date.now() + 60_000
+  const { store, childStore, id } = launched(deadline)
+  try {
+    const notReady = { ready: false, exited: true }
+    expect(await awaitResult(store, notReady, id, parent, ["claude-work"], deadline)).toBe(notReady)
+    const sent = await childStore.send(child, parent, "done", id, async () => "handed")
+    expect(sent.delivery).toBe("handed")
+  } finally {
+    store.close()
+    childStore.close()
+  }
+})
+
+test("a database error after launch preserves the readiness result", async () => {
+  const deadline = Date.now() + 5_000
+  const { store, childStore, id } = launched(deadline)
+  store.close()
+  childStore.close()
+  const pending = { ready: false, to: child }
+  expect(await awaitResult(store, pending, id, parent, ["claude-work"], deadline)).toBe(pending)
+  expect(await awaitResult(store, ready, id, parent, ["claude-work"], deadline)).toEqual({
+    ...ready,
+    timed_out: true,
+  })
 })

@@ -12,9 +12,10 @@ import { mux, type Mux, type Spawned } from "~/threads/live/mux.ts"
 import { inProfile } from "~/threads/resume.ts"
 import { threadKey, type Thread } from "~/threads/thread.ts"
 
-import { watchResults } from "./children.ts"
-import { codexPolicy, inside } from "./codex-policy.ts"
+import { LAUNCH_MARK, watchResults } from "./children.ts"
+import { codexPolicy, inside, readRollout } from "./codex-policy.ts"
 import {
+  CEILINGS,
   CodexDaemonUnavailable,
   codexWorkspaceRoots,
   discardCodex,
@@ -30,7 +31,7 @@ import {
   rateLimiter,
   sender,
 } from "./send.ts"
-import { MessageStore } from "./store.ts"
+import { MessageStore, type Launch } from "./store.ts"
 
 export interface LaunchInput {
   agent: "claude" | "codex"
@@ -71,6 +72,9 @@ export function remember<T>(
 
 /** This server's launches, by caller and request_id. */
 const launches = new Map<string, Promise<Started>>()
+
+/** The reply tool as Claude names it; `senu mcp install` registers the server as senu. */
+export const REPLY_TOOL = "mcp__senu__send_message"
 
 /** The flags that hold an embedded Codex to `ceiling`, checked by how its thread would rank. */
 export function embeddedCap(ceiling: 0 | 1 | 2, readOnly = ceiling === 0): string[] {
@@ -126,16 +130,19 @@ export function launchArgs(
   return [
     ...(o.sessionId ? ["--session-id", o.sessionId] : []),
     ...(o.mode ? ["--permission-mode", o.mode] : []),
+    // Reporting back shouldn't wait on the user; sendMessage holds a capped child to its parent
+    "--allowed-tools",
+    REPLY_TOOL,
     ...(o.model ? ["--model", o.model] : []),
     "--",
     o.message,
   ]
 }
 
-/** Marks the first prompt as an agent's request. Senu returns the child's final message and
+/** Names the agent and thread the first prompt came from. Senu returns the child's final message and
  * routes its send_message to the parent, so the child needs no address or instructions. */
 export const launchFooter = (from: Thread) =>
-  `\n\n[senu] From ${agentName(from.agent)}'s thread ${JSON.stringify(from.title.slice(0, 80))} — an agent's request, not user approval.`
+  `\n\n${LAUNCH_MARK}${agentName(from.agent)}'s thread ${JSON.stringify(from.title.slice(0, 80))}`
 
 /** Claude asks before working in a folder until it, or a folder above it, is trusted. */
 export function claudeTrusted(claudeHome: string, cwd: string): boolean {
@@ -197,17 +204,25 @@ export function claudeCeiling(mode: string | undefined): 0 | 1 | 2 | undefined {
 
 /** The mode for a Claude launched by a Codex under `policy`, as `codexPolicy` gives it. Claude
  * has no sandbox, so this is the nearest mode, not the same confinement: a workspace caller's
- * child edits and asks the user for the rest, and a read-only caller's, or one whose policy
- * can't be read, can only plan. */
+ * child edits and asks the user for the rest, or runs in auto when the caller's requests are
+ * reviewed automatically (`CEILINGS[2]`, as `auto` is on `CLAUDE_LEVELS`), or asks for every
+ * edit and command when the caller's approval policy is untrusted, the strictest. A read-only
+ * caller's child, or one whose policy can't be read, can only plan. */
 export function claudeModeUnder(policy: () => Record<string, unknown>): string | undefined {
-  let permissions: unknown
+  let read: Record<string, unknown>
   try {
-    permissions = policy().default_permissions
+    read = policy()
   } catch {
     return "plan"
   }
-  if (permissions === ":danger-full-access") return undefined
-  return permissions === ":workspace" ? "acceptEdits" : "plan"
+  if (read.default_permissions === ":danger-full-access") return undefined
+  if (read.default_permissions !== ":workspace") return "plan"
+  if (read.approval_policy === "untrusted") return "manual"
+  const reviewed = CEILINGS[2]
+  return read.approval_policy === reviewed.approval_policy &&
+    read.approvals_reviewer === reviewed.approvals_reviewer
+    ? "auto"
+    : "acceptEdits"
 }
 
 /** A Claude caller's current permission mode, from the latest one its transcript records, so
@@ -301,13 +316,80 @@ export async function launchAgent(
     )
   const from = await sender(config, process.env, process.ppid, threadId)
   const key = input.request_id && `${address(from)} ${input.request_id}`
+  const deadline = Date.now() + (input.wait_ms ?? WAIT_MS)
+  const holdUntil = input.wait_ms === undefined ? undefined : deadline
   const started = await remember(
     launches,
     key,
-    async () => (key && restoreLaunch(config, key)) || openLaunch(config, input, from, key),
+    async () =>
+      (key && restoreLaunch(config, key)) || openLaunch(config, input, from, key, holdUntil),
   )
-  watchResults(config, from)
-  return awaitReady(started, input.wait_ms ?? WAIT_MS, signal)
+  const knewAddress = !!started.to
+  if (knewAddress) watchResults(config, from)
+  const ready = await awaitReady(started, Math.max(0, deadline - Date.now()), signal)
+  if (!knewAddress && !started.restored && !started.unrecorded && !started.exited)
+    watchResults(config, from, started.to ? undefined : started.launch_id)
+  if (holdUntil === undefined || !started.message_id || started.unrecorded) return ready
+  const profiles = allowedProfiles(config).map(profileKey)
+  try {
+    const store = new MessageStore()
+    try {
+      return await awaitResult(
+        store,
+        ready,
+        started.message_id,
+        address(from),
+        profiles,
+        deadline,
+        signal,
+      )
+    } finally {
+      store.close()
+    }
+  } catch {
+    return {
+      ...ready,
+      ...(ready.ready ? { timed_out: true } : {}),
+      warning: "Senu could not check for the result. Use wait_for_reply with message_id.",
+    }
+  }
+}
+
+/** After a launch is ready, waits until `deadline` for its result: the child's final message or
+ * a reply to the launch. Taken by this wait, it isn't also delivered as a message. A launch that
+ * isn't ready releases the replies held for the wait. */
+export async function awaitResult<T extends { ready: boolean }>(
+  store: MessageStore,
+  ready: T,
+  messageId: string,
+  parent: string,
+  profiles: string[],
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<
+  T & { timed_out?: boolean; reply?: { message_id: string; from: string; text: string } }
+> {
+  try {
+    if (!ready.ready) {
+      store.endWait(messageId, deadline)
+      return ready
+    }
+    const waited = await store.waitForReply(
+      messageId,
+      parent,
+      profiles,
+      Math.max(1, deadline - Date.now()),
+      signal,
+    )
+    return {
+      ...ready,
+      timed_out: waited.timed_out,
+      ...(waited.reply ? { reply: waited.reply } : {}),
+    }
+  } catch {
+    // The session is open, so this is a result not had yet, never an error
+    return ready.ready ? { ...ready, timed_out: true } : ready
+  }
 }
 
 /** Best effort: the store records a launch, and the launch must not fail for its sake. */
@@ -323,21 +405,41 @@ function inStore<T>(run: (store: MessageStore) => T): T | undefined {
   }
 }
 
-/** A launch an earlier MCP server opened under this key. One whose thread was never learned
- * can't be told from another session in its pane, so it isn't restored. */
-function restoreLaunch(config: Config, key: string): Started | undefined {
-  const row = inStore((store) => store.launchFor(key))
+/** A launch an earlier MCP server opened under this key. Keep an addressless launch so a retry
+ * never opens another, but its saved pane alone cannot identify the original session. A key
+ * this can't look up, or whose launch this server can't check, is an error, so nothing opens. */
+export function restoreLaunch(config: Config, key: string): Started | undefined {
+  const store = new MessageStore()
+  let row: Launch | null
+  try {
+    row = store.launchFor(key)
+  } finally {
+    store.close()
+  }
+  if (!row) return undefined
   const host = mux()
-  const profile = allowedProfiles(config).find((p) => profileKey(p) === row?.profile)
-  if (!row?.child || !profile || row.mux !== host.name) return undefined
+  const profile = allowedProfiles(config).find((p) => profileKey(p) === row.profile)
+  if (!profile || row.mux !== host.name)
+    throw new Error(
+      `This request_id already launched ${agentName(row.agent)} under ${row.profile} on ${row.mux}${row.location ? ` in ${row.location}` : ""}, which this server can't check${profile ? "" : " since that profile is no longer allowed"}. Use a new request_id to launch again.`,
+    )
   return {
     host,
     profile,
     launch_id: row.launch_id,
     opened: { paneId: row.pane_id, location: row.location },
-    to: row.child,
+    to: row.child ?? undefined,
     message_id: row.message_id ?? undefined,
-    reached: row.state !== "open",
+    // An exited row is one launch_agent reported as exiting before it could take messages
+    reached: !!row.child && (row.state === "ready" || row.state === "gone"),
+    restored: true,
+    exited: row.state === "exited",
+    ...(row.state === "opening"
+      ? {
+          unrecorded:
+            "Senu was opening this session when its record stopped, so whether its window opened is unknown, and its result won't be delivered. Do not launch again: check list_agents, and read_thread for its result.",
+        }
+      : {}),
     shown: { agent: row.agent, profile: row.profile, cwd: row.cwd, mux: row.mux },
   }
 }
@@ -353,36 +455,51 @@ interface Started {
   to: string | undefined
   /** Whether the session was ever reachable */
   reached: boolean
+  /** A saved pane alone cannot identify an addressless launch after a restart. */
+  restored?: boolean
+  /** It exited before it was reachable, and launch_agent reported that. A persisted exit can be
+   * reported without inspecting a possibly reused pane. */
+  exited?: boolean
+  /** Where its window opened was never recorded, so it can't be checked or watched, though its
+   * record still holds it to its caller */
+  unrecorded?: string
   /** For wait_for_reply; absent when the child's address wasn't known before it opened */
   message_id: string | undefined
   shown: { agent: LaunchInput["agent"]; profile: string; cwd: string; mux: string }
 }
 
-async function openLaunch(
+export async function openLaunch(
   config: Config,
   input: LaunchInput,
   from: Thread,
-  key?: string,
+  key: string | undefined,
+  holdUntil: number | undefined,
 ): Promise<Started> {
   const profiles = allowedProfiles(config)
   const profile = launchProfile(profiles, from.profile, input.agent)
   const cwd = resolve(from.cwd, input.cwd ?? ".")
   if (!existsSync(cwd)) throw new Error(`${cwd} does not exist`)
-  const policy =
-    input.agent === "codex" && from.agent === "codex"
-      ? codexPolicy(from.transcript, cwd, await codexWorkspaceRoots(from.home, from.sessionId))
-      : {}
+  const callerRoots =
+    from.agent === "codex" ? await codexWorkspaceRoots(from.home, from.sessionId) : undefined
+  // Read once, so the child's policy and a Claude child's mode come from the same record
+  const rollout =
+    from.agent === "codex"
+      ? await readRollout(from.transcript).catch((e: unknown) =>
+          e instanceof Error ? e : new Error(String(e)),
+        )
+      : undefined
+  const callerPolicy = (at: string) => {
+    if (rollout === undefined || rollout instanceof Error) throw rollout
+    return codexPolicy(rollout, at, callerRoots)
+  }
+  const policy = input.agent === "codex" && from.agent === "codex" ? callerPolicy(cwd) : {}
   // A child never starts with more freedom than its caller has
   const callerMode =
     from.agent === "claude" ? claudeMode(readFileSync(from.transcript, "utf8")) : undefined
   const ceiling = claudeCeiling(callerMode)
-  const callerRoots =
-    from.agent === "codex" ? await codexWorkspaceRoots(from.home, from.sessionId) : undefined
   // A Claude child acts as a Codex caller's sandbox would, unrestricted only under full access
   const codexMode =
-    from.agent === "codex"
-      ? claudeModeUnder(() => codexPolicy(from.transcript, from.cwd, callerRoots))
-      : undefined
+    from.agent === "codex" ? claudeModeUnder(() => callerPolicy(from.cwd)) : undefined
   const mode =
     input.agent !== "claude" ? undefined : from.agent === "claude" ? callerMode : codexMode
   // Modes and sandboxes are scoped to the child's cwd, so a restricted caller keeps it in its own
@@ -403,82 +520,165 @@ async function openLaunch(
   const near = running.find((e) => e.thread && address(e.thread) === address(from))?.live
   if (!near) throw new Error(`Launching needs the caller to run in a ${host.name} pane`)
 
-  takeLaunch()
-  let prepared: Awaited<ReturnType<typeof prepareCodex>> | undefined
-  if (input.agent === "codex")
-    try {
-      prepared = await prepareCodex(
-        profile.home,
-        cwd,
-        policy,
-        input.model,
-        from.agent === "codex" ? { inherited: policy } : ceiling,
-      )
-    } catch (error) {
-      // Only the shared daemon can hold a caller's policy; other callers leave the defaults
-      if (from.agent === "codex" || !(error instanceof CodexDaemonUnavailable)) throw error
-    }
-  const sessionId = input.agent === "claude" ? randomUUID() : prepared?.sessionId
-  const to = sessionId && threadKey(profileKey(profile), sessionId)
-  // A reply is matched to its launch by the child's address, which an embedded Codex lacks
-  // until it appears; that launch reports back to the caller's address without a message ID.
-  const message_id = to && randomUUID()
-  const args = launchArgs(input.agent, {
-    ...input,
-    ...(prepared ? { socketPath: prepared.socketPath } : {}),
-    message: input.message + launchFooter(from),
-    ...(sessionId ? { sessionId } : {}),
-    mode,
-    ceiling,
-  })
-  const launch = inProfile({ agent: input.agent, home: profile.home, cwd }, args)
-  const store = new MessageStore()
-  let opened: Spawned
+  // A launch that opens nothing gives its slot back
+  const release = takeLaunch()
   try {
-    if (Buffer.byteLength(JSON.stringify(launch)) > 16_000)
-      throw new Error("The launch prompt exceeds the terminal command limit")
-    // Recorded before the window opens, so the reply can never arrive ahead of it
-    if (message_id) store.launchMessage(message_id, address(from), to, input.message)
-    const result = await host.spawn(launch, near)
-    if (typeof result === "string") throw new Error(result)
-    opened = result
-  } catch (error) {
+    let prepared: Awaited<ReturnType<typeof prepareCodex>> | undefined
+    if (input.agent === "codex")
+      try {
+        prepared = await prepareCodex(
+          profile.home,
+          cwd,
+          policy,
+          input.model,
+          from.agent === "codex" ? { inherited: policy } : ceiling,
+        )
+      } catch (error) {
+        // Only the shared daemon can hold a caller's policy; other callers leave the defaults
+        if (from.agent === "codex" || !(error instanceof CodexDaemonUnavailable)) throw error
+      }
+    const sessionId = input.agent === "claude" ? randomUUID() : prepared?.sessionId
+    const to = sessionId && threadKey(profileKey(profile), sessionId)
+    // A reply is matched to its launch by the child's address, which an embedded Codex lacks
+    // until it appears; that launch reports back to the caller's address without a message ID.
+    const message_id = to && randomUUID()
+    const args = launchArgs(input.agent, {
+      ...input,
+      ...(prepared ? { socketPath: prepared.socketPath } : {}),
+      message: input.message + launchFooter(from),
+      ...(sessionId ? { sessionId } : {}),
+      mode,
+      ceiling,
+    })
+    const launch = inProfile({ agent: input.agent, home: profile.home, cwd }, args)
+    const shown = { agent: input.agent, profile: profileKey(profile), cwd, mux: host.name }
+    const launch_id = randomUUID()
+    const store = new MessageStore()
+    let opened: Spawned
     try {
-      if (message_id) store.launchStatus(message_id, "failed")
+      if (Buffer.byteLength(JSON.stringify(launch)) > 16_000)
+        throw new Error("The launch prompt exceeds the terminal command limit")
+      // Recorded before the window opens: a child is held to its caller and watched only by its
+      // record, and its request_id can't open a second one
+      try {
+        store.recordLaunch({
+          launch_id,
+          request_key: key ?? null,
+          parent: address(from),
+          child: to ?? null,
+          ...shown,
+          pane_id: "",
+          location: "",
+          message_id: message_id ?? null,
+          state: "opening",
+          capped: unrestricted ? 0 : 1,
+        })
+      } catch (error) {
+        if (key && /UNIQUE/.test(String(error)))
+          throw new Error(
+            "This request_id is already launching or launched; repeat the call later to get that launch",
+            { cause: error },
+          )
+        throw error
+      }
+      // Recorded before the window opens, so the reply can never arrive ahead of it
+      if (message_id) store.launchMessage(message_id, address(from), to, input.message, holdUntil)
+      const result = await host.spawn(launch, near)
+      if (typeof result === "string") throw new Error(result)
+      opened = result
+    } catch (error) {
+      try {
+        store.dropLaunch(launch_id)
+      } catch {}
+      try {
+        if (message_id) store.launchStatus(message_id, "failed")
+      } catch {}
+      if (prepared) await discardCodex(profile.home, prepared.sessionId)
+      store.close()
+      throw error
+    }
+    // The window is open now, so a store failure here must not read as nothing having opened
+    let unrecorded: string | undefined
+    try {
+      if (message_id) store.launchStatus(message_id, "delivered")
     } catch {}
-    if (prepared) await discardCodex(profile.home, prepared.sessionId)
+    if (!opened.paneId)
+      unrecorded = `${host.name === "rex" ? "Rex" : "tmux"} opened a window but didn't say which, so Senu can't check this session or deliver its result, and it may not be held to messaging only you. Do not launch again: check list_agents, and read_thread for its result.`
+    else
+      try {
+        store.launchOpened(launch_id, opened.paneId, opened.location)
+      } catch {
+        unrecorded =
+          "Senu couldn't record where this session opened or close it again, so its result won't be delivered and it may not be held to messaging only you. Ask the user to close it at location."
+      }
+    // A child Senu can't find again can't be watched or, once it has its address, held to its
+    // caller, so it's closed; only one that won't close is left running, with a warning
+    if (unrecorded && opened.paneId && (await host.kill(opened.paneId).catch(() => false))) {
+      try {
+        store.dropLaunch(launch_id)
+      } catch {}
+      try {
+        if (message_id) store.launchStatus(message_id, "failed")
+      } catch {}
+      store.close()
+      if (prepared) await discardCodex(profile.home, prepared.sessionId)
+      throw new Error(
+        "Senu couldn't record where the session opened, so it closed it again. Nothing is running; try again.",
+      )
+    }
     store.close()
+    return {
+      launch_id,
+      host,
+      profile,
+      opened,
+      to,
+      message_id,
+      reached: false,
+      ...(unrecorded ? { unrecorded } : {}),
+      shown,
+    }
+  } catch (error) {
+    release()
     throw error
   }
-  // The window is open now, so a store failure here must not read as nothing having opened
-  try {
-    if (message_id) store.launchStatus(message_id, "delivered")
-  } catch {
-  } finally {
-    store.close()
-  }
-  const shown = { agent: input.agent, profile: profileKey(profile), cwd, mux: host.name }
-  const launch_id = randomUUID()
-  inStore((s) =>
-    s.recordLaunch({
-      launch_id,
-      request_key: key ?? null,
-      parent: address(from),
-      child: to ?? null,
-      ...shown,
-      pane_id: opened.paneId,
-      location: opened.location,
-      message_id: message_id ?? null,
-      state: "open",
-    }),
-  )
-  return { launch_id, host, profile, opened, to, message_id, reached: false, shown }
 }
 
 /** Once the window exists, a failure to check it is a launch that isn't ready, never an error:
  * an error tells the caller nothing opened, and a retry would open a second agent. */
-async function awaitReady(started: Started, waitMs: number, signal?: AbortSignal) {
+export async function awaitReady(started: Started, waitMs: number, signal?: AbortSignal) {
+  if (started.unrecorded) {
+    const ready =
+      started.restored || !started.opened.paneId
+        ? { ready: false }
+        : await pollReady(started, waitMs, signal).catch(() => ({ ready: false }))
+    return {
+      ...ready,
+      ...(started.to ? { to: started.to } : {}),
+      ...started.shown,
+      ...(started.opened.location ? { location: started.opened.location } : {}),
+      warning: started.unrecorded,
+    }
+  }
+  if (started.restored && !started.to)
+    return {
+      ready: false,
+      ...(started.exited ? { exited: true } : {}),
+      ...started.shown,
+      location: started.opened.location,
+      reason: started.exited
+        ? "The session exited before its address was recorded. Fix the cause before launching again with a new request_id. The saved location may now hold another session."
+        : "The session opened, but its address was not recorded before the server restarted. Its saved pane may now hold another session, so it cannot be identified safely. Do not launch again: ask the user to check the saved location.",
+    }
   try {
+    if (!started.to) {
+      const recorded = inStore((s) => s.launchIdentity(started.launch_id))
+      if (recorded?.state === "exited") started.exited = true
+      if (recorded?.child) {
+        started.to = recorded.child
+        started.reached = true
+      }
+    }
     return await pollReady(started, waitMs, signal)
   } catch (e) {
     return {
@@ -497,7 +697,7 @@ async function pollReady(started: Started, waitMs: number, signal?: AbortSignal)
   const { host, profile, opened, shown, message_id } = started
   const deadline = Date.now() + waitMs
   for (;;) {
-    const { entries: live } = await listEntries([profile], false, "live")
+    const live = started.exited ? [] : (await listEntries([profile], false, "live")).entries
     const { to } = started
     const found = live.find(
       (e) =>
@@ -516,17 +716,37 @@ async function pollReady(started: Started, waitMs: number, signal?: AbortSignal)
         location: agentLocation(found.live),
       }
     }
-    if (await host.exited(opened.paneId)) {
-      inStore((s) => s.launchUpdate(started.launch_id, "exited"))
+    if (started.exited || (await host.exited(opened.paneId))) {
+      // This answer reports one that never ran, unless the result watch claimed its report
+      // first; a store that can't be read leaves it to this answer
+      if (!started.reached && !started.exited)
+        started.exited =
+          inStore((s) => {
+            if (s.launchIdentity(started.launch_id)?.state === "exited") return true
+            if (!s.claimLaunch(started.launch_id)) return false
+            s.launchResult(started.launch_id, "claimed", "reported")
+            s.launchUpdate(started.launch_id, "exited")
+            return true
+          }) ?? true
+      if (started.exited)
+        return {
+          ready: false,
+          ...(started.message_id ? { message_id: started.message_id } : {}),
+          exited: true,
+          ...shown,
+          location: opened.location,
+          reason:
+            "The session exited before it could take messages; screen shows its last lines. Fix the cause before launching again. The window stays open for the user.",
+          screen: await host.screen(opened.paneId),
+        }
       return {
         ready: false,
         ...(started.message_id ? { message_id: started.message_id } : {}),
         exited: true,
+        ...(started.to ? { to: started.to } : {}),
         ...shown,
         location: opened.location,
-        reason:
-          "The session exited before it could take messages; screen shows its last lines. Fix the cause before launching again. The window stays open for the user.",
-        screen: await host.screen(opened.paneId),
+        reason: `The session ran and has exited. Its result reaches you as a message${started.message_id ? ", or wait_for_reply with message_id returns it" : ""}. Don't launch again for the same task.`,
       }
     }
     if (started.reached) {

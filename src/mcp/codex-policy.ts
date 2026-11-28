@@ -1,4 +1,5 @@
-import { readFileSync, realpathSync } from "node:fs"
+import { realpathSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { isAbsolute, resolve, relative, sep } from "node:path"
 
@@ -51,26 +52,32 @@ const managed = z
   .strict()
 const context = z.object({
   cwd: z.string(),
-  approval_policy: z.enum(["never", "on-request", "on-failure"]),
+  approval_policy: z.enum(["never", "on-request", "on-failure", "untrusted"]),
   approvals_reviewer: z.enum(["user", "auto_review", "guardian_subagent"]),
   permission_profile: z.union([managed, z.object({ type: z.literal("disabled") }).strict()]),
 })
 
-/** Only translate a canonical Codex policy. Unknown or incomplete policies fail before spawn. */
-export function codexPolicy(
-  rollout: string,
-  cwd: string,
-  workspaceRoots?: string[],
-): Record<string, unknown> {
-  // The caller is mid-turn and still appending. A record cut short could be a newer, stricter
-  // turn_context, so wait for it to finish rather than read the one before it.
-  let text = readFileSync(rollout, "utf8")
+/** A Codex caller's rollout once its last record is complete. The caller is mid-turn and still
+ * appending; a record cut short could be a newer, stricter turn_context, so wait for it to
+ * finish rather than read the one before it. */
+export async function readRollout(rollout: string): Promise<string> {
+  let text = await readFile(rollout, "utf8")
   for (let tries = 0; text && !text.endsWith("\n") && tries < 10; tries++) {
-    Bun.sleepSync(50)
-    text = readFileSync(rollout, "utf8")
+    await Bun.sleep(50)
+    text = await readFile(rollout, "utf8")
   }
   if (text && !text.endsWith("\n"))
     throw new Error("The caller's Codex rollout is still being written; try the launch again")
+  return text
+}
+
+/** Only translate a canonical Codex policy, from a rollout `readRollout` read. Unknown or
+ * incomplete policies fail before spawn. */
+export function codexPolicy(
+  text: string,
+  cwd: string,
+  workspaceRoots?: string[],
+): Record<string, unknown> {
   const lines = text.split("\n")
   const envelope = z.object({ type: z.string(), payload: z.unknown() })
   const last = (type: string) => {

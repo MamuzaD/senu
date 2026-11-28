@@ -354,6 +354,20 @@ export function rexRunArgs(launch: Launch, sessionId: string, flags: string[] = 
   ]
 }
 
+/** The tab `rex run --json` reports creating, or undefined when its output isn't that. */
+export function rexCreated(out: string): { window_id: string; block_ids: string[] } | undefined {
+  try {
+    const created = JSON.parse(out)
+    return typeof created?.window_id === "string" &&
+      Array.isArray(created.block_ids) &&
+      created.block_ids.every((b: unknown) => typeof b === "string")
+      ? created
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function rexSpawn(launch: Launch, near: Live): Promise<Spawned | string> {
   const { host, target } = parts(near.paneId)
   if (host) return `can't launch beside an agent on ${host}`
@@ -365,9 +379,11 @@ async function rexSpawn(launch: Launch, near: Live): Promise<Spawned | string> {
     "--autostart=false",
     ...rexRunArgs(launch, session_id, flags),
   ])
-  const created = ok ? (JSON.parse(out) as { window_id: string; block_ids: string[] }) : undefined
+  if (!ok) return "Rex could not open a tab"
+  // rex run succeeded, so the tab exists even when its reply can't be read
+  const created = rexCreated(out)
   const blockId = created?.block_ids[0]
-  if (!created || !blockId) return "Rex could not open a tab"
+  if (!created || !blockId) return { paneId: "", location: "" }
   // The tab exists now, so locating it is best effort, never "nothing opened"
   let location = created.window_id
   try {
@@ -409,9 +425,9 @@ export async function rexOpenWindow(launch: Launch): Promise<boolean> {
   if (!ok) return false
   // The agent is already running, so a tab the app can't select still counts; failing here
   // would make a retry start a second copy
-  const created = JSON.parse(out) as { window_id: string; block_ids: string[] }
-  const blockId = created.block_ids[0]
-  if (blockId) await rexJump(paneId(sessionId, blockId), created.window_id)
+  const created = rexCreated(out)
+  const blockId = created?.block_ids[0]
+  if (created && blockId) await rexJump(paneId(sessionId, blockId), created.window_id)
   return true
 }
 

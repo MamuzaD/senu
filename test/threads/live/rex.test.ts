@@ -4,6 +4,7 @@ import {
   floating,
   paneId,
   rexRow,
+  rexCreated,
   rexRunArgs,
   terminalsIn,
   type RexAgent,
@@ -142,6 +143,16 @@ describe("rexRow", () => {
     expect(rexRow(agent({ title: "Fix login | senu" })).label).toBe("Fix login")
     expect(rexRow(agent({ title: "senu" })).label).toBe("senu")
   })
+})
+
+test("a rex run reply that isn't the created tab reads as unknown, not as an error", () => {
+  expect(rexCreated('{"window_id":"w1","block_ids":["b1"]}')).toEqual({
+    window_id: "w1",
+    block_ids: ["b1"],
+  })
+  expect(rexCreated("warning: update available\n{}")).toBeUndefined()
+  expect(rexCreated('{"window_id":"w1"}')).toBeUndefined()
+  expect(rexCreated("")).toBeUndefined()
 })
 
 describe("rexRunArgs", () => {

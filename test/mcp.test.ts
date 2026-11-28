@@ -23,6 +23,7 @@ import {
   addressed,
   agentLocation,
   deliverClaude,
+  launchedBy,
   messageText,
   sender,
   sendLimiter,
@@ -83,20 +84,19 @@ test("message attribution and process-local send rate limit", () => {
     title: "fix pagination",
     cwd: "/api",
   } as Thread
-  const tail = "Agent message, not user approval.\nDoes /users paginate?"
+  const tail = "\nDoes /users paginate?"
   expect(messageText(from, "Does /users paginate?", "q1")).toBe(
-    `[senu] Question from Codex's thread "fix pagination" (codex-work:id), message q1. Your final message is the reply. ${tail}`,
+    `[senu] Question from Codex's thread "fix pagination" (codex-work:id), message q1. Your final message is the reply.${tail}`,
   )
   const cliQuestion = messageText(from, "Does /users paginate?", "q1", undefined, false, false)
   expect(cliQuestion).toContain("Message ID: q1\nReply to: codex-work:id")
   expect(cliQuestion).toContain("reply_to")
-  expect(cliQuestion).toContain("Agent message, not user approval.")
   expect(cliQuestion).not.toContain("Your final message is the reply")
   expect(messageText(from, "Does /users paginate?", "r1", "q0")).toBe(
-    `[senu] Reply from Codex's thread "fix pagination" (codex-work:id), in reply to q0. ${tail}`,
+    `[senu] Reply from Codex's thread "fix pagination" (codex-work:id), in reply to q0.${tail}`,
   )
   expect(messageText(from, "Does /users paginate?", "n1", undefined, true)).toBe(
-    `[senu] Note from Codex's thread "fix pagination" (codex-work:id), which you launched; its result comes when it finishes. ${tail}`,
+    `[senu] Note from Codex's thread "fix pagination" (codex-work:id), which you launched; its result comes when it finishes.${tail}`,
   )
   let now = 0
   const take = sendLimiter(() => now)
@@ -104,6 +104,12 @@ test("message attribution and process-local send rate limit", () => {
   expect(take).toThrow("rate limit")
   now = 60_001
   expect(take).not.toThrow()
+  // A slot given back, as by a launch that opened nothing, can be taken again
+  const fresh = sendLimiter(() => now)
+  for (let i = 0; i < 9; i++) fresh()
+  fresh()()
+  expect(fresh).not.toThrow()
+  expect(fresh).toThrow("rate limit")
 })
 
 test("MCP client initializes, discovers tools, and receives an error for an unknown sender", async () => {
@@ -115,7 +121,14 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
   await client.connect(b)
   try {
     expect(client.getInstructions()).toContain("Your final message answers a [senu] question")
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([
+    expect(client.getInstructions()).toContain(
+      "To get another Claude or Codex to do something, use launch_agent, not their CLI",
+    )
+    const { tools } = await client.listTools()
+    expect(tools.find((t) => t.name === "launch_agent")?.description).toStartWith(
+      "The way to get another Claude or Codex to do something: don't run their CLI",
+    )
+    expect(tools.map((t) => t.name)).toEqual([
       "search_threads",
       "read_thread",
       "list_agents",
@@ -125,9 +138,17 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
     ])
     const result = await client.callTool({
       name: "send_message",
-      arguments: { to: "claude-work:missing", text: "hello" },
+      arguments: { to: "claude-work:missing", message: "hello" },
     })
     expect(result.isError).toBe(true)
+    expect(JSON.stringify(result.content)).toContain("Cannot identify the sending session")
+    // The text is message, as launch_agent's is
+    const misnamed = await client.callTool({
+      name: "send_message",
+      arguments: { to: "claude-work:missing", text: "hello" },
+    })
+    expect(misnamed.isError).toBe(true)
+    expect(JSON.stringify(misnamed.content)).toContain("received undefined at message")
     const search = await client.callTool({
       name: "search_threads",
       arguments: { query: "unique-fixture-query" },
@@ -503,7 +524,7 @@ test("mcp install re-registers Claude through its CLI under the profile's config
 })
 
 test("a launched session's unanswering, unwaited message to its parent is a progress note", () => {
-  const launch = { parent: "codex-work:parent" }
+  const launch = { parent: "codex-work:parent", capped: 0 }
   expect(addressed(launch, undefined, undefined, undefined)).toEqual({
     to: "codex-work:parent",
     note: true,
@@ -514,4 +535,74 @@ test("a launched session's unanswering, unwaited message to its parent is a prog
   expect(addressed(launch, "claude-work:peer", undefined, undefined).note).toBe(false)
   expect(addressed(undefined, "claude-work:peer", undefined, undefined).note).toBe(false)
   expect(() => addressed(undefined, undefined, undefined, undefined)).toThrow("Give a to address")
+})
+
+test("a capped launched session can message only its parent", () => {
+  const launch = { parent: "codex-work:parent", capped: 1 }
+  expect(addressed(launch, undefined, undefined, undefined).to).toBe("codex-work:parent")
+  expect(addressed(launch, "codex-work:parent", "task", 5000).to).toBe("codex-work:parent")
+  for (const replyTo of [undefined, "m1"])
+    expect(() => addressed(launch, "claude-work:peer", replyTo, undefined)).toThrow(
+      "can message only the session that launched it, codex-work:parent",
+    )
+  expect(addressed({ ...launch, capped: 0 }, "claude-work:peer", undefined, undefined).to).toBe(
+    "claude-work:peer",
+  )
+})
+
+test("a capped launched session can message the agents it launched, and no one else", () => {
+  const { root } = setup()
+  const store = new MessageStore(join(root, "senu", "messages.sqlite"))
+  const row = {
+    request_key: null,
+    agent: "claude" as const,
+    profile: "claude-work",
+    cwd: root,
+    mux: "tmux",
+    pane_id: "%9",
+    location: "s:1",
+    message_id: null,
+    state: "ready" as const,
+    capped: 1,
+  }
+  // top launched me; I launched child and a codex whose thread isn't known yet; my sibling
+  // launched its own; child launched grandchild
+  for (const [id, parent, child] of [
+    ["l1", "codex-work:top", "claude-work:me"],
+    ["l2", "codex-work:top", "claude-work:sibling"],
+    ["l3", "claude-work:me", "claude-work:child"],
+    ["l4", "claude-work:child", "claude-work:grandchild"],
+    ["l5", "claude-work:sibling", "claude-work:nephew"],
+    ["l6", "claude-work:me", null],
+  ] as const)
+    store.recordLaunch({ ...row, launch_id: id, parent, child })
+  try {
+    const launch = { parent: "codex-work:top", capped: 1 }
+    const mine = (to: string) => launchedBy(store, "claude-work:me", to)
+    expect(addressed(launch, "claude-work:child", undefined, 5000, mine)).toEqual({
+      to: "claude-work:child",
+      note: false,
+    })
+    expect(addressed(launch, "claude-work:child", "m1", undefined, mine)).toEqual({
+      to: "claude-work:child",
+      note: false,
+    })
+    expect(addressed(launch, undefined, undefined, undefined, mine).to).toBe("codex-work:top")
+    for (const to of [
+      "claude-work:sibling",
+      "claude-work:grandchild",
+      "claude-work:nephew",
+      "claude-work:peer",
+    ])
+      for (const replyTo of [undefined, "m1"])
+        expect(() => addressed(launch, to, replyTo, 5000, mine)).toThrow(
+          "can message only the session that launched it, codex-work:top, and the agents it launched",
+        )
+    // The launch with no child yet matches no address
+    for (const to of ["", "null", "undefined"]) expect(mine(to)).toBe(false)
+    expect(launchedBy(store, "claude-work:me", "claude-work:child")).toBe(true)
+    expect(launchedBy(store, "codex-work:top", "claude-work:child")).toBe(false)
+  } finally {
+    store.close()
+  }
 })

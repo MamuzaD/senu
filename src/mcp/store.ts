@@ -33,12 +33,15 @@ export interface Launch {
   pane_id: string
   location: string
   message_id: string | null
-  state: "open" | "ready" | "exited" | "gone"
+  /** `opening` until its window opens; its pane and location are empty until then */
+  state: "opening" | "open" | "ready" | "exited" | "gone"
   /** How the parent learned the outcome: the child `replied`, or Senu `claimed` and then
    * `reported` that it stopped without replying. Null while a result is owed. */
   result: "replied" | "claimed" | "reported" | "failed" | null
   /** When the result was claimed; a claim its server never finished can be taken over */
   claimed_at: number | null
+  /** Whether the child was launched below unrestricted, which limits it to messaging its parent */
+  capped: number
   /** Whether the parent was told this child is waiting on the user */
   nudged: number
   created_at: number
@@ -57,7 +60,7 @@ export function launchedPanes(path = join(stateDir, "messages.sqlite")): Map<str
     return new Map(
       db
         .query<{ child: string; pane_id: string }, [number]>(
-          "SELECT child, pane_id FROM launches WHERE child IS NOT NULL AND created_at > ? ORDER BY rowid",
+          "SELECT child, pane_id FROM launches WHERE child IS NOT NULL AND state != 'opening' AND created_at > ? ORDER BY rowid",
         )
         .all(Date.now() - RETENTION_MS)
         .map((l) => [l.child, l.pane_id]),
@@ -109,6 +112,7 @@ export class MessageStore {
         result TEXT,
         nudged INTEGER NOT NULL DEFAULT 0,
         claimed_at INTEGER,
+        capped INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS launch_parents ON launches(parent);
@@ -124,7 +128,12 @@ export class MessageStore {
       );
     `)
     // Stores created before launches recorded their result
-    for (const column of ["result TEXT", "nudged INTEGER NOT NULL DEFAULT 0", "claimed_at INTEGER"])
+    for (const column of [
+      "result TEXT",
+      "nudged INTEGER NOT NULL DEFAULT 0",
+      "claimed_at INTEGER",
+      "capped INTEGER NOT NULL DEFAULT 1",
+    ])
       try {
         this.db.exec(`ALTER TABLE launches ADD COLUMN ${column}`)
       } catch {}
@@ -134,13 +143,31 @@ export class MessageStore {
     this.db.close()
   }
 
-  /** The launch prompt participates in the same reply protocol as send_message. */
-  launchMessage(id: string, from: string, to: string, text: string) {
-    this.db
-      .query(
-        'INSERT INTO messages (message_id, "from", "to", text, reply_to, status, created_at) VALUES (?, ?, ?, ?, NULL, \'pending\', ?)',
-      )
-      .run(id, from, to, text, Date.now())
+  /** The launch prompt participates in the same reply protocol as send_message. A launch whose
+   * caller will wait for the result registers that wait until `waitUntil` before the window
+   * opens, as `send` does for `waitMs`. */
+  launchMessage(id: string, from: string, to: string, text: string, waitUntil?: number) {
+    this.db.transaction(() => {
+      this.db
+        .query(
+          'INSERT INTO messages (message_id, "from", "to", text, reply_to, status, created_at) VALUES (?, ?, ?, ?, NULL, \'pending\', ?)',
+        )
+        .run(id, from, to, text, Date.now())
+      if (waitUntil !== undefined)
+        this.db.query("INSERT INTO waits (message_id, until) VALUES (?, ?)").run(id, waitUntil)
+    })()
+  }
+
+  /** Whether a wait for a reply to `id` is running. */
+  waited(id: string, now = Date.now()) {
+    return (
+      this.db.query("SELECT 1 FROM waits WHERE message_id = ? AND until > ?").get(id, now) !== null
+    )
+  }
+
+  /** Ends a wait for `id` that runs no later than `until`; a longer wait keeps it. */
+  endWait(id: string, until: number) {
+    this.db.query("DELETE FROM waits WHERE message_id = ? AND until <= ?").run(id, until)
   }
 
   launchStatus(id: string, status: "delivered" | "failed") {
@@ -148,13 +175,16 @@ export class MessageStore {
   }
 
   recordLaunch(launch: Omit<Launch, "created_at" | "result" | "nudged" | "claimed_at">) {
-    this.db.query("DELETE FROM launches WHERE created_at < ?").run(Date.now() - RETENTION_MS)
+    // A capped child may run, or be resumed, for longer, and its record is what holds it
+    this.db
+      .query("DELETE FROM launches WHERE created_at < ? AND capped = 0")
+      .run(Date.now() - RETENTION_MS)
     this.db
       .query(
         `INSERT INTO launches (launch_id, request_key, parent, child, agent, profile, cwd, mux,
-           pane_id, location, message_id, state, created_at)
+           pane_id, location, message_id, state, capped, created_at)
          VALUES ($launch_id, $request_key, $parent, $child, $agent, $profile, $cwd, $mux,
-           $pane_id, $location, $message_id, $state, $created_at)`,
+           $pane_id, $location, $message_id, $state, $capped, $created_at)`,
       )
       .run(
         Object.fromEntries(
@@ -163,15 +193,41 @@ export class MessageStore {
       )
   }
 
+  /** Records where a launch's window opened, once it has. */
+  launchOpened(id: string, paneId: string, location: string) {
+    const opened = this.db
+      .query(
+        "UPDATE launches SET state = 'open', pane_id = ?, location = ? WHERE launch_id = ? AND state = 'opening'",
+      )
+      .run(paneId, location, id)
+    if (opened.changes !== 1) throw new Error(`Launch ${id} is not opening`)
+  }
+
+  /** Forgets a launch whose window never opened, so its request_id can be retried. */
+  dropLaunch(id: string) {
+    this.db.query("DELETE FROM launches WHERE launch_id = ? AND state = 'opening'").run(id)
+  }
+
   launchFor(requestKey: string) {
     return this.db
       .query<Launch, [string]>("SELECT * FROM launches WHERE request_key = ?")
       .get(requestKey)
   }
 
-  launchUpdate(id: string, state: Launch["state"], child?: string) {
+  launchIdentity(id: string) {
+    return this.db
+      .query<Pick<Launch, "state" | "child">, [string]>(
+        "SELECT state, child FROM launches WHERE launch_id = ?",
+      )
+      .get(id)
+  }
+
+  /** A launch still `opening` has no pane on record to judge, so it keeps that state. */
+  launchUpdate(id: string, state: Exclude<Launch["state"], "opening">, child?: string) {
     this.db
-      .query("UPDATE launches SET state = ?, child = coalesce(?, child) WHERE launch_id = ?")
+      .query(
+        "UPDATE launches SET state = ?, child = coalesce(?, child) WHERE launch_id = ? AND state != 'opening'",
+      )
       .run(state, child ?? null, id)
   }
 
@@ -197,11 +253,30 @@ export class MessageStore {
     )
   }
 
-  /** Marks the parent as told that this child is stuck; false when it already was. */
+  /** Marks the parent as told that this child is stuck; false when it already was, or when the
+   * result has been claimed, reported or replied, so the notice would already be stale. */
   launchNudged(id: string) {
     return (
-      this.db.query("UPDATE launches SET nudged = 1 WHERE launch_id = ? AND nudged = 0").run(id)
-        .changes === 1
+      this.db
+        .query(
+          `UPDATE launches SET nudged = 1 WHERE launch_id = ? AND nudged = 0 AND result IS NULL
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE "from" = launches.child
+             AND "to" = launches.parent AND reply_to = launches.message_id
+             AND status IN ('offered', 'delivered', 'uncertain'))`,
+        )
+        .run(id).changes === 1
+    )
+  }
+
+  /** Whether `from` is in a wait for a reply from `to`, to a launch or a question. */
+  awaiting(from: string, to: string, now = Date.now()) {
+    return (
+      this.db
+        .query(
+          `SELECT 1 FROM waits JOIN messages USING (message_id)
+           WHERE messages."from" = ? AND messages."to" = ? AND waits.until > ?`,
+        )
+        .get(from, to, now) !== null
     )
   }
 
@@ -213,7 +288,11 @@ export class MessageStore {
       .query<Launch & { replied: number }, [string]>(
         `SELECT launches.*, (COALESCE(launches.result, '') IN ('replied', 'reported') OR EXISTS (
            SELECT 1 FROM messages WHERE "from" = launches.child AND "to" = launches.parent
-           AND reply_to = launches.message_id AND status IN ('delivered', 'uncertain'))) AS replied
+           AND reply_to = launches.message_id AND status IN ('delivered', 'uncertain')
+         ) OR EXISTS (
+           SELECT 1 FROM answers x JOIN messages a ON a.message_id = x.reply_id
+           WHERE x.message_id = launches.message_id AND a.status IN ('delivered', 'uncertain')
+         )) AS replied
          FROM launches WHERE parent = ? ORDER BY rowid DESC`,
       )
       .all(parent)
@@ -227,6 +306,21 @@ export class MessageStore {
           "SELECT * FROM launches WHERE child = ? ORDER BY created_at DESC LIMIT 1",
         )
         .get(child) ?? undefined
+    )
+  }
+
+  /** The launch whose window is `paneId`, for a session whose address it never learned: an
+   * embedded Codex before its thread was found, or one opened before a restart. Whatever runs in
+   * that pane is taken for it, so a capped child is held to its parent even then; a pane whose
+   * launch was seen exiting has moved on. */
+  launchIn(mux: string, paneId: string, profile: string) {
+    return (
+      this.db
+        .query<Launch, [string, string, string]>(
+          `SELECT * FROM launches WHERE child IS NULL AND mux = ? AND pane_id = ? AND profile = ?
+           AND state NOT IN ('opening', 'exited') ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(mux, paneId, profile) ?? undefined
     )
   }
 
@@ -248,40 +342,31 @@ export class MessageStore {
            AND (r.state = 'open' OR (r.state = 'claimed' AND r.claimed_at < ?))
            AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.reply_to = m.message_id
              AND a."from" = m."to" AND a.status != 'failed')
+           AND NOT EXISTS (
+             SELECT 1 FROM answers x JOIN messages a ON a.message_id = x.reply_id
+             WHERE x.message_id = m.message_id AND a.status != 'failed'
+           )
          ORDER BY m.created_at`,
       )
       .all(from, since, Date.now() - STALE_CLAIM_MS)
   }
 
-  /** Claims a request's automatic reply, so two servers never both send it; stale claims are
+  /** Claims every request in a turn together, so two servers never both send its reply. Stale claims are
    * taken over as a launch's are. */
-  claimRequest(messageId: string, now = Date.now()) {
+  claimRequests(messageIds: string[], now = Date.now()) {
     return (
       this.db
         .query(
-          `UPDATE requests SET state = 'claimed', claimed_at = ?1 WHERE message_id = ?2
-           AND (state = 'open' OR (state = 'claimed' AND claimed_at < ?1 - ?3))`,
+          `WITH eligible AS MATERIALIZED (
+             SELECT message_id FROM requests WHERE message_id IN (SELECT value FROM json_each(?2))
+               AND (state = 'open' OR (state = 'claimed' AND claimed_at < ?1 - ?3))
+           )
+           UPDATE requests SET state = 'claimed', claimed_at = ?1
+           WHERE message_id IN (SELECT message_id FROM eligible)
+             AND (SELECT count(*) FROM eligible) = json_array_length(?2)`,
         )
-        .run(now, messageId, STALE_CLAIM_MS).changes === 1
+        .run(now, JSON.stringify(messageIds), STALE_CLAIM_MS).changes === messageIds.length
     )
-  }
-
-  /** A message `from` already sent `to` with exactly `text` since `since`, so the same final
-   * message isn't sent twice, as a launch result and as a request's reply. */
-  alreadySent(from: string, to: string, text: string, since: number) {
-    return this.db
-      .query<{ message_id: string }, [string, string, string, number]>(
-        `SELECT message_id FROM messages WHERE "from" = ? AND "to" = ? AND text = ?
-         AND created_at >= ? AND status IN ('delivered', 'uncertain') ORDER BY rowid LIMIT 1`,
-      )
-      .get(from, to, text, since)?.message_id
-  }
-
-  /** Makes `replyId` the answer a wait for `messageId` returns. */
-  pinAnswer(messageId: string, replyId: string) {
-    this.db
-      .query("INSERT OR IGNORE INTO answers (message_id, reply_id) VALUES (?, ?)")
-      .run(messageId, replyId)
   }
 
   closeRequest(messageId: string, state: "replied" | "failed") {
@@ -346,9 +431,16 @@ export class MessageStore {
       claimWindowMs = CLAIM_WINDOW_MS,
       waitMs,
       note = false,
-    }: { claimWindowMs?: number; waitMs?: number | undefined; note?: boolean } = {},
+      alsoAnswers = [],
+    }: {
+      claimWindowMs?: number
+      waitMs?: number | undefined
+      note?: boolean
+      alsoAnswers?: string[]
+    } = {},
   ) {
     if (replyTo !== undefined) this.checkReply(from, to, replyTo)
+    for (const answer of alsoAnswers) this.checkReply(from, to, answer)
     const id = crypto.randomUUID()
     const awaited = this.db
       .transaction(() => {
@@ -388,6 +480,7 @@ export class MessageStore {
             waiting ? "offered" : "pending",
             now,
           )
+        for (const answer of alsoAnswers) this.pinAnswer(answer, id)
         if (waitMs !== undefined)
           this.db.query("INSERT INTO waits (message_id, until) VALUES (?, ?)").run(id, now + waitMs)
         return waiting
@@ -457,8 +550,7 @@ export class MessageStore {
       throw new Error("timeout_ms must be between 1 and 60000")
     this.sent(id, from, profiles)
     const until = Date.now() + timeoutMs
-    const stopWaiting = () =>
-      this.db.query("DELETE FROM waits WHERE message_id = ? AND until <= ?").run(id, until)
+    const stopWaiting = () => this.endWait(id, until)
     this.db.query("DELETE FROM waits WHERE until <= ?").run(Date.now())
     this.db
       .query(
@@ -519,13 +611,26 @@ export class MessageStore {
     const first = this.db
       .query<{ message_id: string }, [string, string, string]>(
         `SELECT message_id FROM messages WHERE reply_to = ? AND "from" = ? AND "to" = ?
-         AND status = 'delivered' ORDER BY rowid LIMIT 1`,
+         AND status IN ('delivered', 'uncertain') ORDER BY rowid LIMIT 1`,
       )
       .get(message.message_id, message.to, message.from)
     if (!first) return null
-    this.db
-      .query("INSERT OR IGNORE INTO answers (message_id, reply_id) VALUES (?, ?)")
-      .run(message.message_id, first.message_id)
+    this.pinAnswer(message.message_id, first.message_id)
     return answer()
+  }
+
+  private pinAnswer(messageId: string, replyId: string) {
+    this.db
+      .query(
+        `INSERT INTO answers (message_id, reply_id) VALUES (?, ?)
+         ON CONFLICT (message_id) DO UPDATE SET reply_id = excluded.reply_id
+         WHERE NOT EXISTS (SELECT 1 FROM messages
+           WHERE message_id = answers.reply_id AND status != 'failed')
+         OR (EXISTS (SELECT 1 FROM messages
+               WHERE message_id = answers.reply_id AND status IN ('pending', 'offered'))
+           AND EXISTS (SELECT 1 FROM messages
+               WHERE message_id = excluded.reply_id AND status IN ('delivered', 'uncertain')))`,
+      )
+      .run(messageId, replyId)
   }
 }
