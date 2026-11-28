@@ -5,7 +5,7 @@ import { join } from "node:path"
 import type { Config } from "~/config.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/profiles.ts"
-import { listEntries, type Live } from "~/threads/entries.ts"
+import { listEntries, type Entry, type Live } from "~/threads/entries.ts"
 import { mux } from "~/threads/live/mux.ts"
 import { parentCodexThreads, type Holder } from "~/threads/running.ts"
 import { listThreads, threadKey, type Thread } from "~/threads/thread.ts"
@@ -27,6 +27,19 @@ const offPaneReason = (h: Holder) =>
 
 const sharedTitleReason = (panes: Live[]) =>
   `its title is shown by several ${mux().name} windows (${panes.map(agentLocation).join(", ")}), so which one runs it is unclear`
+
+/** A running agent as list_agents shows it; idle_s counts from its transcript's last write. */
+export const peer = (e: Entry & { thread: Thread; live: Live }, now = Date.now()) => ({
+  to: address(e.thread),
+  agent: e.agent,
+  profile: e.thread.profile,
+  cwd: e.cwd,
+  title: e.title,
+  state: e.live.state,
+  idle_s: Math.max(0, Math.round((now - e.updatedMs) / 1000)),
+  mux: mux().name,
+  location: agentLocation(e.live),
+})
 
 export async function announce(config: Config, version: string, threadId?: string) {
   const from = await sender(config, process.env, process.ppid, threadId)
@@ -64,14 +77,7 @@ export async function listAgents(config: Config, threadId?: string) {
       e.live && e.thread && e.agent !== "opencode"
         ? [
             {
-              to: address(e.thread),
-              agent: e.agent,
-              profile: e.thread.profile,
-              cwd: e.cwd,
-              title: e.title,
-              state: e.live.state,
-              mux: mux().name,
-              location: agentLocation(e.live),
+              ...peer({ ...e, thread: e.thread, live: e.live }),
               senu: versions.get(address(e.thread)),
               ...(address(e.thread) === self ? { self: true } : {}),
               ...child(address(e.thread)),

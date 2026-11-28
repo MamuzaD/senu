@@ -91,7 +91,7 @@ export function createServer(config: Config) {
     "list_agents",
     {
       description:
-        "List running Claude and Codex sessions you can message. Copy to verbatim into send_message. self marks you. senu is the Senu version a peer last served; a peer on another version must restart to load this one. launched_by_you marks a session you launched, with its message_id and whether its result reached you (replied). unreachable lists sessions that can't be messaged, and why.",
+        "List running Claude and Codex sessions you can message. Copy to verbatim into send_message. self marks you. idle_s is seconds since its transcript last changed. senu is the Senu version a peer last served; a peer on another version must restart to load this one. launched_by_you marks a session you launched, with its message_id and whether its result reached you (replied). unreachable lists sessions that can't be messaged, and why.",
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },

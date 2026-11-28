@@ -25,6 +25,7 @@ import {
   deliverClaude,
   launchedBy,
   messageText,
+  peer,
   sender,
   sendLimiter,
 } from "~/mcp/send.ts"
@@ -293,10 +294,10 @@ test("CLI and stdio MCP run from another cwd with inherited profile restrictions
       reply: { text: "stored answer" },
     })
     const path = join(root, "senu", "messages.sqlite")
-    const peer = new MessageStore(path)
+    const peerStore = new MessageStore(path)
     const waits = new Database(path, { readonly: true })
     try {
-      const asked = await peer.send(
+      const asked = await peerStore.send(
         "codex-personal:cli-session",
         "claude-work:peer",
         "second question",
@@ -310,7 +311,7 @@ test("CLI and stdio MCP run from another cwd with inherited profile restrictions
       while (!waits.query("SELECT 1 FROM waits WHERE message_id = ?").get(asked.message_id))
         await Bun.sleep(10)
       let delivered = false
-      const held = await peer.send(
+      const held = await peerStore.send(
         "claude-work:peer",
         "codex-personal:cli-session",
         "awaited answer",
@@ -328,7 +329,7 @@ test("CLI and stdio MCP run from another cwd with inherited profile restrictions
       })
     } finally {
       waits.close()
-      peer.close()
+      peerStore.close()
     }
     const missing = await client.callTool({
       name: "wait_for_reply",
@@ -528,6 +529,35 @@ test("mcp install re-registers Claude through its CLI under the profile's config
   ])
   writeFileSync(fake, "#!/bin/sh\necho no such scope >&2\nexit 1\n")
   expect(await installCommand(config, ["/new/senu"], { claude: fake, codex: null })).toBe(1)
+})
+
+test("list_agents shows how long ago each peer's transcript last changed", () => {
+  const thread: Thread = {
+    sessionId: "id",
+    agent: "codex",
+    profile: "codex-work",
+    home: "/h",
+    title: "fix pagination",
+    cwd: "/repo",
+    updatedMs: 1_000,
+    transcript: "/t",
+  }
+  const live = {
+    state: "done" as const,
+    paneId: "%1",
+    windowId: "@1",
+    windowIndex: 2,
+    session: "s",
+  }
+  const entry = { thread, agent: thread.agent, title: thread.title, cwd: thread.cwd, live }
+  expect(peer({ ...entry, updatedMs: 1_000 }, 91_400)).toMatchObject({
+    to: "codex-work:id",
+    state: "done",
+    idle_s: 90,
+    location: "s:2",
+  })
+  // A clock behind the transcript's write isn't a negative idle time
+  expect(peer({ ...entry, updatedMs: 5_000 }, 1_000).idle_s).toBe(0)
 })
 
 test("a launched session's unanswering, unwaited message to its parent is a progress note", () => {
