@@ -123,6 +123,8 @@ export interface Running {
   paneByThread: Map<string, string>
   /** The processes holding threads outside every pane, by `threadKey` */
   offPane: Map<string, Holder>
+  /** The panes a daemon-hosted Codex thread's title matches when several do, by `threadKey` */
+  sharedTitle: Map<string, string[]>
 }
 
 /** The holders `panesFor` could not place, leaving out processes that exited. */
@@ -197,23 +199,15 @@ function terminalThreadTitles(title: string): string[] {
 
 type TitledPane = Pick<Pane, "id" | "oscTitle" | "cwd" | "session">
 
-/** Only accept a title/cwd match unique across both open threads and client panes. `launched`
- * names the pane Senu opened each of its own threads in; there the title only has to still
- * agree, since a TUI that moved on with /new shows another, so threads that share a title stay
- * reachable. An approval notice keeps the thread's name behind it and is matched on that; a
- * bare notice names nothing, so its pane is left unplaced. */
-export function addCodexTitles(
-  live: Map<string, string>,
-  threads: CodexThreadIdentity[],
-  panes: TitledPane[],
-  launched: ReadonlyMap<string, string> = new Map(),
-): Map<string, string> {
+/** The open threads each pane's title and cwd could belong to. An approval notice keeps the
+ * thread's name behind it and is matched on that; a bare notice names nothing. */
+function titleMatches(threads: CodexThreadIdentity[], panes: TitledPane[]) {
   const identities = threads.map((t) => ({
     key: t.key,
     cwd: t.cwd,
     titles: new Set(t.titles.flatMap(terminalThreadTitles)),
   }))
-  const all = panes.map((pane) => {
+  return panes.map((pane) => {
     const notice = /^(?:● )?(?:\[ [!.] \] )?Action Required(?: \| (.*))?$/i.exec(pane.oscTitle)
     const shown = notice ? notice[1] : pane.oscTitle
     const named = (text: string) =>
@@ -224,6 +218,34 @@ export function addCodexTitles(
     const unclear = !!notice && named(pane.oscTitle).length > 0
     return { pane: pane.id, threads: shown && !unclear ? named(shown) : [] }
   })
+}
+
+/** The free panes each unplaced thread's title matches, for threads several panes match. */
+export function sharedCodexTitles(
+  placed: ReadonlyMap<string, string>,
+  threads: CodexThreadIdentity[],
+  panes: TitledPane[],
+): Map<string, string[]> {
+  const occupied = new Set(placed.values())
+  const shared = new Map<string, string[]>()
+  for (const { pane, threads: matches } of titleMatches(threads, panes))
+    for (const { key } of matches)
+      if (!placed.has(key) && !occupied.has(pane))
+        shared.set(key, [...(shared.get(key) ?? []), pane])
+  return new Map([...shared].filter(([, ids]) => ids.length > 1))
+}
+
+/** Only accept a title/cwd match unique across both open threads and client panes. `launched`
+ * names the pane Senu opened each of its own threads in; there the title only has to still
+ * agree, since a TUI that moved on with /new shows another, so threads that share a title stay
+ * reachable. A bare approval notice leaves its pane unplaced. */
+export function addCodexTitles(
+  live: Map<string, string>,
+  threads: CodexThreadIdentity[],
+  panes: TitledPane[],
+  launched: ReadonlyMap<string, string> = new Map(),
+): Map<string, string> {
+  const all = titleMatches(threads, panes)
   const matched = new Map(live)
   const occupied = new Set(live.values())
   for (const [key, pane] of launched) {
@@ -309,7 +331,11 @@ export async function runningThreads(
     titled,
     identities.length ? launchedPanes() : undefined,
   )
-  return { paneByThread, offPane: offPanes(holders, procs, paneByThread) }
+  return {
+    paneByThread,
+    offPane: offPanes(holders, procs, paneByThread),
+    sharedTitle: sharedCodexTitles(paneByThread, identities, titled),
+  }
 }
 
 export function codexPids(

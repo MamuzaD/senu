@@ -51,7 +51,9 @@ With `wait_ms`, `launch_agent` waits that long in all for the child to be ready 
 result, which it returns instead of delivering; after a timeout the result arrives as a message. A
 launched child can leave out `to` to send its parent a progress note or a question; neither is its
 result. A question sent with `send_message` is answered the same way: by the final message of the
-turn it starts. Without `wait_ms`, `launch_agent` waits only for readiness, which means the session
+turn it starts, or, if the peer quits before that turn ends, with a note that it left none. If you
+interrupt a child or deny an approval, a prompt you send within 5 minutes steers the same turn and its answer is the result; otherwise the turn is reported as stopped
+without a final message. Without `wait_ms`, `launch_agent` waits only for readiness, which means the session
 can receive messages, not that its task is done. A child left waiting on you for an approval is
 reported once, after any wait on it ends, and not at all once its result is in.
 A retry with the same `request_id` finds its launch again, including after the MCP server restarts;

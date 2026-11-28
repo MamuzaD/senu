@@ -121,6 +121,9 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
   await client.connect(b)
   try {
     expect(client.getInstructions()).toContain("Your final message answers a [senu] question")
+    const [first] = client.getInstructions()!.split("\n")
+    expect(first!.length).toBeLessThan(250)
+    expect(first).toContain("launch Claude or Codex sessions")
     expect(client.getInstructions()).toContain(
       "To get another Claude or Codex to do something, use launch_agent, not their CLI",
     )

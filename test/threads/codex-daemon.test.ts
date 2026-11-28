@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { codexThreadIdentities } from "~/threads/codex.ts"
-import { addCodexTitles } from "~/threads/running.ts"
+import { addCodexTitles, sharedCodexTitles } from "~/threads/running.ts"
 
 const thread = { key: "codex-work:a", cwd: "/work", titles: ["Review frontend"] }
 const pane = { id: "%1", cwd: "/work", oscTitle: "⠧ Review frontend | work", session: "s" }
@@ -33,6 +33,20 @@ describe("daemon title matching", () => {
       { oscTitle: "Review front… | work" },
     ])
       expect(addCodexTitles(new Map(), [thread], [{ ...pane, ...change }]).size).toBe(0)
+  })
+
+  test("names the panes an unplaced thread's title matches, when several do", () => {
+    const other = { ...thread, key: "codex-work:b" }
+    const panes = [pane, { ...pane, id: "%2" }, { ...pane, id: "%3", oscTitle: "Other | work" }]
+    expect(sharedCodexTitles(new Map(), [thread, other], panes)).toEqual(
+      new Map([
+        [thread.key, ["%1", "%2"]],
+        [other.key, ["%1", "%2"]],
+      ]),
+    )
+    // A placed thread, or a pane that holds another, is no longer in question
+    expect(sharedCodexTitles(new Map([[other.key, "%2"]]), [thread, other], panes).size).toBe(0)
+    expect(sharedCodexTitles(new Map(), [thread], [pane]).size).toBe(0)
   })
 
   test("detects collisions after Codex sanitizes the emitted title", () => {

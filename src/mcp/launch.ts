@@ -7,7 +7,7 @@ import type { Config, Profile } from "~/config.ts"
 import { expandHome, home } from "~/paths.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/profiles.ts"
-import { listEntries } from "~/threads/entries.ts"
+import { listEntries, type Live } from "~/threads/entries.ts"
 import { mux, type Mux, type Spawned } from "~/threads/live/mux.ts"
 import { inProfile } from "~/threads/resume.ts"
 import { threadKey, type Thread } from "~/threads/thread.ts"
@@ -304,6 +304,26 @@ export function checkCodexModel(codexHome: string, model: string) {
   throw new Error(`Codex has no model ${model}; choose one of ${listed.join(", ")}`)
 }
 
+/** The pane to open a child beside. A daemon-hosted Codex is placed by its title, so another
+ * window with the same title leaves it unplaced; any of them will do when they share a session,
+ * since the child only opens in the caller's session. */
+export function callerPane(
+  placed: Live | null | undefined,
+  shared: Live[],
+  title: string,
+  muxName: string,
+): Live {
+  if (placed) return placed
+  const [first] = shared
+  if (first && shared.every((l) => l.host === first.host && l.session === first.session))
+    return first
+  if (first)
+    throw new Error(
+      `Can't tell which ${muxName} window runs the caller: ${shared.map(agentLocation).join(", ")} all show its title "${title}". Close the ones that aren't the caller and try again.`,
+    )
+  throw new Error(`Launching needs the caller to run in a ${muxName} pane`)
+}
+
 export async function launchAgent(
   config: Config,
   input: LaunchInput,
@@ -516,9 +536,13 @@ export async function openLaunch(
     )
   if (input.agent === "codex" && input.model) checkCodexModel(profile.home, input.model)
   const host = mux()
-  const { entries: running } = await listEntries(profiles, false, "live")
-  const near = running.find((e) => e.thread && address(e.thread) === address(from))?.live
-  if (!near) throw new Error(`Launching needs the caller to run in a ${host.name} pane`)
+  const { entries: running, sharedTitle } = await listEntries(profiles, false, "live")
+  const near = callerPane(
+    running.find((e) => e.thread && address(e.thread) === address(from))?.live,
+    sharedTitle.get(address(from)) ?? [],
+    from.title,
+    host.name,
+  )
 
   // A launch that opens nothing gives its slot back
   const release = takeLaunch()

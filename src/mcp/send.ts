@@ -25,6 +25,9 @@ export const agentLocation = (live: Live) =>
 const offPaneReason = (h: Holder) =>
   `held by ${h.command} (pid ${h.pid}) outside every ${mux().name} pane`
 
+const sharedTitleReason = (panes: Live[]) =>
+  `its title is shown by several ${mux().name} windows (${panes.map(agentLocation).join(", ")}), so which one runs it is unclear`
+
 export async function announce(config: Config, version: string, threadId?: string) {
   const from = await sender(config, process.env, process.ppid, threadId)
   const store = new MessageStore()
@@ -37,7 +40,7 @@ export async function announce(config: Config, version: string, threadId?: strin
 
 export async function listAgents(config: Config, threadId?: string) {
   const profiles = allowedProfiles(config)
-  const { entries, failed, offPane } = await listEntries(profiles, false, "live")
+  const { entries, failed, offPane, sharedTitle } = await listEntries(profiles, false, "live")
   const self = await sender(config, process.env, process.ppid, threadId).then(
     address,
     () => undefined,
@@ -82,7 +85,9 @@ export async function listAgents(config: Config, threadId?: string) {
       profile: t.profile,
       cwd: t.cwd,
       title: t.title,
-      reason: offPaneReason(offPane.get(address(t))!),
+      reason: sharedTitle.has(address(t))
+        ? sharedTitleReason(sharedTitle.get(address(t))!)
+        : offPaneReason(offPane.get(address(t))!),
     })),
     failed,
   }

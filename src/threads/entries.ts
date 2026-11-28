@@ -61,21 +61,30 @@ const unthreaded = (rows: PaneRow[], threaded: Set<string>, cwdOf: (paneId: stri
     agentEntry(r, cwdOf(r.paneId)),
   )
 
+function paneLive({ panes, rows }: Pick<Seen, "panes" | "rows">) {
+  const paneById = new Map(panes.map((p) => [p.id, p]))
+  const rowByPane = new Map(rows.map((r) => [r.paneId, r]))
+  return (paneId: string): Live | undefined => {
+    const pane = paneById.get(paneId)
+    if (!pane) return undefined
+    const state = rowByPane.get(paneId)?.state ?? "idle"
+    const { windowId, windowIndex, paneIndex, session } = pane
+    return { state, paneId, windowId, windowIndex, paneIndex, session }
+  }
+}
+
 export function joinEntries(
   threads: Thread[],
-  seen: Omit<Seen, "offPane">,
+  seen: Omit<Seen, "offPane" | "sharedTitle">,
   withUnthreaded: boolean,
 ): Entry[] {
   const paneById = new Map(seen.panes.map((p) => [p.id, p]))
-  const rowByPane = new Map(seen.rows.map((r) => [r.paneId, r]))
+  const liveIn = paneLive(seen)
   const listed = new Set(threads.map((t) => threadKey(t.profile, t.sessionId)))
   const live = new Map<string, Live>()
   for (const [key, paneId] of seen.paneByThread) {
-    const pane = paneById.get(paneId)
-    if (!pane || !listed.has(key)) continue
-    const state = rowByPane.get(paneId)?.state ?? "idle"
-    const { windowId, windowIndex, paneIndex, session } = pane
-    live.set(key, { state, paneId, windowId, windowIndex, paneIndex, session })
+    const pane = liveIn(paneId)
+    if (pane && listed.has(key)) live.set(key, pane)
   }
   const threaded = new Set([...live.values()].map((l) => l.paneId))
   return [
@@ -142,7 +151,16 @@ export async function listEntries(
     recent: { ids: new Set([...ids, ...pins]), since: Date.now() - recentMs },
   }
   const { threads, failed } = listThreads(profiles, only[scope])
-  return { entries: joinEntries(threads, seen, withUnthreaded), failed, offPane: seen.offPane }
+  const liveIn = paneLive(seen)
+  const sharedTitle = new Map(
+    [...seen.sharedTitle].map(([key, panes]) => [key, panes.flatMap((id) => liveIn(id) ?? [])]),
+  )
+  return {
+    entries: joinEntries(threads, seen, withUnthreaded),
+    failed,
+    offPane: seen.offPane,
+    sharedTitle,
+  }
 }
 
 export class OpenError extends Error {}

@@ -1,7 +1,7 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs"
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs"
 import { setTimeout } from "node:timers/promises"
 
-import type { Config } from "~/config.ts"
+import type { Config, Profile } from "~/config.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/profiles.ts"
 import { entries, readTranscript } from "~/search/scan.ts"
@@ -41,18 +41,70 @@ interface TranscriptRecord {
   type?: string
   subtype?: string
   timestamp?: string
+  turnCompanion?: boolean
   content?: unknown
-  payload?: { type?: string }
+  isSidechain?: boolean
+  payload?: { type?: string; role?: string; content?: unknown }
   message?: { stop_reason?: string; content?: unknown }
-  toolUseResult?: { backgroundTaskId?: unknown; agentId?: unknown; status?: unknown }
+  toolUseResult?: {
+    backgroundTaskId?: unknown
+    agentId?: unknown
+    status?: unknown
+    task_id?: unknown
+  }
+}
+
+/** How a turn ended: with its final message, or stopped short by the user, as when they deny an
+ * approval, which leaves none. */
+export type TurnEnd = "complete" | "stopped"
+
+/** How long a turn the user stopped must stay stopped to be over. A user who interrupts to steer
+ * sends their next prompt sooner, and that turn's answer is the result. */
+const STOPPED_MS = 5 * 60_000
+
+/** Whether a turn the user stopped at `at` has stayed stopped long enough to be over, by `now`.
+ * Without a time, or once the session has exited, it is over at once. */
+const stayedStopped = (at: string | undefined, now: number, exited: boolean) => {
+  const time = Date.parse(at ?? "")
+  return exited || !Number.isFinite(time) || now - time >= STOPPED_MS
+}
+
+/** Whether a prompt at `next` steers the turn the user stopped at `stoppedAt`, rather than
+ * starting a new one. */
+const steers = (stoppedAt: string | undefined, next: string | undefined) => {
+  const stopped = Date.parse(stoppedAt ?? "")
+  const time = Date.parse(next ?? "")
+  return Number.isFinite(stopped) && Number.isFinite(time) && time - stopped < STOPPED_MS
+}
+
+const CLAUDE_INTERRUPT = /^\[Request interrupted by user( for tool use)?\]$/
+
+/** A Claude user record that only says the user interrupted the turn. */
+const claudeInterrupt = (r: TranscriptRecord) => {
+  const content = r.message?.content
+  return (
+    r.type === "user" &&
+    Array.isArray(content) &&
+    content.length === 1 &&
+    CLAUDE_INTERRUPT.test(String(content[0]?.text))
+  )
 }
 
 /** Whether a session's latest turn is over, by its own transcript rather than its screen: a turn
  * that pauses between tools has written no ending. Codex brackets a turn with task_started and
- * task_complete. Claude closes one with a turn_duration record, or in older versions an
- * end_turn message; a user record after that is the next turn. A Claude turn that ended with a
- * background command or agent still running resumes when it finishes, so it isn't over yet. */
-export function turnEnded(agent: Launch["agent"], tail: string, now = Date.now()): boolean {
+ * task_complete, or turn_aborted. Claude closes one with a turn_duration record, or in older
+ * versions an end_turn message, and an interrupted one with a user record saying so; another
+ * user record after that is the next turn. A stopped turn is over only once it has stayed
+ * stopped for `STOPPED_MS`, since the user may be steering it, or once the session has `exited`,
+ * when nobody can. A Claude turn that ended with a background command or
+ * agent still running resumes when it finishes, so it isn't over yet. One stopped with TaskStop
+ * gets no notice, only the stop's result. */
+export function turnEnd(
+  agent: Launch["agent"],
+  tail: string,
+  now = Date.now(),
+  exited = false,
+): TurnEnd | undefined {
   const records = tail.split("\n").flatMap((line): TranscriptRecord[] => {
     try {
       return [JSON.parse(line)]
@@ -62,9 +114,14 @@ export function turnEnded(agent: Launch["agent"], tail: string, now = Date.now()
   })
   if (agent === "codex") {
     const last = records.findLast(
-      (r) => r.type === "event_msg" && /^task_(started|complete)$/.test(r.payload?.type ?? ""),
+      (r) =>
+        r.type === "event_msg" &&
+        /^(task_started|task_complete|turn_aborted)$/.test(r.payload?.type ?? ""),
     )
-    return last?.payload?.type === "task_complete"
+    if (last?.payload?.type === "task_complete") return "complete"
+    return last?.payload?.type === "turn_aborted" && stayedStopped(last.timestamp, now, exited)
+      ? "stopped"
+      : undefined
   }
   const end = records.findLastIndex(
     (r) =>
@@ -73,20 +130,25 @@ export function turnEnded(agent: Launch["agent"], tail: string, now = Date.now()
       r.type === "user",
   )
   const last = records[end]
-  if (!last || last.type === "user") return false
-  if (last.type === "assistant" && last.message?.stop_reason !== "end_turn") return false
+  if (last && claudeInterrupt(last))
+    return stayedStopped(last.timestamp, now, exited) ? "stopped" : undefined
+  if (!last || last.type === "user") return undefined
+  if (last.type === "assistant" && last.message?.stop_reason !== "end_turn") return undefined
   const running = new Set<string>()
   for (const r of records) {
     const started = r.toolUseResult
     const id =
       started?.backgroundTaskId ?? (started?.status === "async_launched" ? started.agentId : "")
     if (typeof id === "string" && id) running.add(id)
+    if (typeof started?.task_id === "string") running.delete(started.task_id)
     const text =
       typeof r.content === "string" ? r.content : JSON.stringify(r.message?.content ?? "")
     for (const [, done] of text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) running.delete(done!)
   }
   const endedAt = Date.parse(last.timestamp ?? "")
   return !running.size || (Number.isFinite(endedAt) && now - endedAt > BACKGROUND_MS)
+    ? "complete"
+    : undefined
 }
 
 const TAIL_BYTES = 512 * 1024
@@ -115,18 +177,15 @@ export function finalMessage(
   since = 0,
 ): string | undefined {
   if (agent !== "claude" && agent !== "codex") return undefined
-  let last: string | undefined
-  try {
-    for (const e of entries({ kind: agent, path: transcript }, readTranscript(transcript)))
-      if (e.role === "assistant" && !(Date.parse(e.time) <= since)) last = e.text
-  } catch {}
-  return last
+  return lastMessage(agent, transcriptLines(transcript), since)
 }
 
 /** The records of the turn that took message `id`: from the record holding its ID to the next
  * turn's start. Claude also logs a message it holds while busy, as a queue-operation; only the
  * record that hands it to the model counts. A Claude turn resumed by its background work's
- * notification is still the same turn. */
+ * notification is still the same turn, as is one Claude Code prompts to go on after it ended
+ * with nothing visible to say: a turnCompanion record, like a skill's text. So is a prompt that
+ * steers a turn the user stopped less than `STOPPED_MS` before. */
 export function requestTurn(agent: Launch["agent"], lines: string[], id: string) {
   const range = requestTurnRange(agent, lines, id)
   return range && lines.slice(range.start, range.end)
@@ -143,24 +202,38 @@ function requestTurnRange(agent: Launch["agent"], lines: string[], id: string) {
   const start = lines.findIndex((l, i) => l.includes(id) && records[i]?.type !== "queue-operation")
   if (start < 0) return undefined
   let ended = false
+  /** When the user stopped the turn, if that's how it ended */
+  let stoppedAt: string | undefined
+  const end = (stopped: boolean, r: TranscriptRecord) => {
+    ended = true
+    stoppedAt = stopped ? (r.timestamp ?? "") : undefined
+  }
+  /** Whether a next turn starts at `r`, or `r` steers this one */
+  const next = (r: TranscriptRecord) => {
+    if (stoppedAt === undefined || !steers(stoppedAt, r.timestamp)) return true
+    ended = false
+    stoppedAt = undefined
+    return false
+  }
   for (let i = start + 1; i < lines.length; i++) {
     const r = records[i]
     if (!r) continue
     if (agent === "codex") {
       const type = r.type === "event_msg" ? r.payload?.type : undefined
-      if (type === "task_complete") ended = true
-      else if (type === "task_started" && ended) return { start, end: i }
+      if (type === "task_complete" || type === "turn_aborted") end(type === "turn_aborted", r)
+      else if (type === "task_started" && ended && next(r)) return { start, end: i }
       continue
     }
     if (
       (r.type === "system" && r.subtype === "turn_duration") ||
       (r.type === "assistant" && r.message?.stop_reason === "end_turn")
     )
-      ended = true
-    else if (r.type === "user" && ended) {
+      end(false, r)
+    else if (claudeInterrupt(r)) end(true, r)
+    else if (r.type === "user" && ended && !r.turnCompanion) {
       const content = r.message?.content
       const tool = Array.isArray(content) && content.some((c) => c?.type === "tool_result")
-      if (!tool && !JSON.stringify(content ?? "").includes("<task-notification>"))
+      if (!tool && !JSON.stringify(content ?? "").includes("<task-notification>") && next(r))
         return { start, end: i }
     }
   }
@@ -170,16 +243,76 @@ function requestTurnRange(agent: Launch["agent"], lines: string[], id: string) {
 /** Starts a launched session's first prompt, before the name of the thread that launched it. */
 export const LAUNCH_MARK = "[senu] From "
 
-/** The last assistant message among transcript `lines`. */
-export function lastMessage(agent: Launch["agent"], lines: string[]): string | undefined {
+/** The answer to a launch: the final message of the turn its task started, and how that turn
+ * ended. A turn the user starts in the child afterwards isn't the answer, and a session that
+ * exited mid-turn left a progress note, not one. Undefined when the transcript has no launch
+ * prompt to start from. */
+export function launchAnswer(
+  agent: Launch["agent"],
+  transcript: string,
+  since = 0,
+  now = Date.now(),
+  exited = false,
+): { last: string | undefined; end: TurnEnd | undefined } | undefined {
+  const turn = requestTurn(agent, transcriptLines(transcript), LAUNCH_MARK)
+  if (!turn) return undefined
+  const end = turnEnd(agent, turn.join("\n"), now, exited)
+  return { end, last: end === "complete" ? lastMessage(agent, turn, since) : undefined }
+}
+
+/** The last assistant message among transcript `lines`, after `since`. None if the last one is
+ * empty, as a turn's final message can be: an earlier note in the turn isn't its answer. */
+export function lastMessage(
+  agent: Launch["agent"],
+  lines: string[],
+  since = 0,
+): string | undefined {
+  const after = (time: string | undefined) => !(Date.parse(time ?? "") <= since)
   let last: string | undefined
   for (const e of entries({ kind: agent, path: "" }, Buffer.from(lines.join("\n"))))
-    if (e.role === "assistant") last = e.text
-  return last
+    if (e.role === "assistant" && after(e.time)) last = e.text
+  const final = lines
+    .map((line): TranscriptRecord | undefined => {
+      try {
+        return JSON.parse(line)
+      } catch {
+        return undefined
+      }
+    })
+    .findLast((r) => r && after(r.timestamp) && assistantMessage(agent, r))
+  return final && !said(agent, final) ? undefined : last
+}
+
+const assistantMessage = (agent: Launch["agent"], r: TranscriptRecord) =>
+  agent === "codex"
+    ? r.type === "response_item" && r.payload?.type === "message" && r.payload.role === "assistant"
+    : r.type === "assistant" && !r.isSidechain
+
+/** Whether an assistant message has any text: Codex can end a turn with an empty final_answer,
+ * Claude with only thinking. */
+function said(agent: Launch["agent"], r: TranscriptRecord) {
+  const content = agent === "codex" ? r.payload?.content : r.message?.content
+  if (typeof content === "string") return !!content.trim()
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (b) =>
+        ["text", "output_text", "input_text"].includes(b?.type) &&
+        typeof b.text === "string" &&
+        !!b.text.trim(),
+    )
+  )
 }
 
 /** A finished turn's final message, cut to fit; or why there is none. */
-export function resultText(how: Ending, session: string, last: string | undefined): string {
+export function resultText(
+  how: Ending,
+  session: string,
+  last: string | undefined,
+  end?: TurnEnd,
+): string {
+  if (end === "stopped")
+    return `Its turn stopped without a final message, interrupted or with an approval denied; read_thread ${session} shows what it did.`
   if (!last) return `It left no final message; read_thread ${session} shows what it did.`
   const cut = last.length > RESULT_CHARS
   return cut
@@ -211,8 +344,17 @@ export const stuck = (
   awaited = false,
 ) => state === "blocked" && blocked + 1 >= BLOCKED_SWEEPS && !finished && !awaited
 
-export const stuckText = (from: Pick<Thread, "agent" | "title">, location: string) =>
-  `[senu] ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} is waiting on the user in ${location} (an approval or an answer); tell the user if its result matters.`
+/** Dated, since an embedded Codex parent only reads it between turns, by when the child may have
+ * moved on; Codex's queue can't take a message back. */
+export const stuckText = (
+  from: Pick<Thread, "agent" | "title">,
+  location: string,
+  at = new Date(),
+) =>
+  `[senu] As of ${clock(at)}, ${agentName(from.agent)} ${JSON.stringify(from.title.slice(0, 80))} was waiting on the user in ${location} (an approval or an answer). If its result matters, check it still is with list_agents before telling the user.`
+
+const clock = (at: Date) =>
+  [at.getHours(), at.getMinutes(), at.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":")
 
 /** The requests among `asked` that arrived during the launch turn. A question that reaches a child
  * mid-turn joins that turn, so the launch's result answers it too. */
@@ -231,11 +373,81 @@ export function sharedRequests(
   })
 }
 
-function transcriptLines(path: string): string[] {
+function transcriptLines(path: string, offset = 0): string[] {
+  if (!offset)
+    try {
+      return readTranscript(path).toString("utf8").split("\n")
+    } catch {
+      return []
+    }
+  let fd: number | undefined
   try {
-    return readTranscript(path).toString("utf8").split("\n")
+    fd = openSync(path, "r")
+    const bytes = Buffer.alloc(Math.max(0, fstatSync(fd).size - offset))
+    readSync(fd, bytes, 0, bytes.length, offset)
+    return bytes.toString("utf8").split("\n")
   } catch {
     return []
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+/** What a sweep last read of a request's turn: the transcript's size and mtime then, and the byte
+ * offset of the line that took the request, once found. Requests in the same turn share the
+ * offset of its end, measured in the uncompressed transcript. */
+export interface TurnRead {
+  size: number
+  mtimeMs: number
+  offset: number
+  endOffset: number | undefined
+  turn: string[] | undefined
+}
+
+/** The turn that took request `id`, read again only when the transcript has changed since `seen`,
+ * and then from the request's own line on; a compressed transcript is read whole. */
+export function readTurn(
+  agent: Launch["agent"],
+  path: string,
+  id: string,
+  seen?: TurnRead,
+): TurnRead | undefined {
+  let size: number, mtimeMs: number
+  try {
+    ;({ size, mtimeMs } = statSync(path))
+  } catch {
+    return undefined
+  }
+  if (seen && seen.size === size && seen.mtimeMs === mtimeMs) return seen
+  const from = (offset: number) => {
+    const lines = transcriptLines(path, offset)
+    const range = requestTurnRange(agent, lines, id)
+    const lineOffset = (index: number) =>
+      offset +
+      Buffer.byteLength(lines.slice(0, index).join("\n")) +
+      (index > 0 && index < lines.length ? 1 : 0)
+    return {
+      size,
+      mtimeMs,
+      offset: !range || path.endsWith(".zst") ? 0 : lineOffset(range.start),
+      endOffset: range ? lineOffset(range.end) : undefined,
+      turn: range && lines.slice(range.start, range.end),
+    }
+  }
+  // A transcript rewritten under the offset is read whole again
+  const offset = seen && seen.offset < size ? seen.offset : 0
+  const read = from(offset)
+  return read.turn || !offset ? read : from(0)
+}
+
+/** The addresses of running agents in `profiles`, or undefined when that can't be told. */
+async function runningAddresses(profiles: Profile[]): Promise<Set<string> | undefined> {
+  try {
+    const { entries: live, failed } = await listEntries(profiles, false, "live")
+    if (failed.length) return undefined
+    return new Set(live.flatMap((e) => (e.live && e.thread ? [address(e.thread)] : [])))
+  } catch {
+    return undefined
   }
 }
 
@@ -319,12 +531,11 @@ async function sweepLaunches(
     const entry = live.find((e) => e.thread && e.live && address(e.thread) === l.child)
     // A daemon-hosted Codex that no pane could be matched to still has its transcript
     const thread = entry?.thread ?? listThreads(profiles, { ids: new Set([l.child]) }).threads[0]
-    const lines = thread ? transcriptLines(thread.transcript) : []
-    const turn = requestTurn(l.agent, lines, LAUNCH_MARK)
-    const finished =
-      !!thread && turnEnded(l.agent, turn ? turn.join("\n") : transcriptTail(thread.transcript))
+    const exited = await host.exited(l.pane_id)
+    const end = thread && turnEnd(l.agent, transcriptTail(thread.transcript), Date.now(), exited)
+    const finished = !!end
     const wasQuiet = quiet.get(l.launch_id) ?? 0
-    const how = ending(await host.exited(l.pane_id), finished, wasQuiet)
+    const how = ending(exited, finished, wasQuiet)
     quiet.set(l.launch_id, finished ? wasQuiet + 1 : 0)
     const session = l.child.slice(l.profile.length + 1)
     const child = {
@@ -344,13 +555,22 @@ async function sweepLaunches(
       await deliver(from, stuckText(child, l.location)).catch(() => {})
     // Claimed first, so two servers for one parent never both report it
     if (!how || !store.claimLaunch(l.launch_id)) continue
-    const last = turn
-      ? lastMessage(l.agent, turn)
-      : thread && finalMessage(l.agent, thread.transcript, l.created_at)
-    const text = resultText(how, session, last)
+    const own = thread && launchAnswer(l.agent, thread.transcript, l.created_at, Date.now(), exited)
+    // Without a launch prompt, the session's last message answers, unless its turn was stopped
+    const { last, end: ended } = own || {
+      end,
+      last:
+        thread && end !== "stopped"
+          ? finalMessage(l.agent, thread.transcript, l.created_at)
+          : undefined,
+    }
+    const text = resultText(how, session, last, ended)
     const replyTo = l.message_id ?? undefined
     const asked = store.openRequests(address(from), l.created_at).filter((r) => r.to === l.child)
-    const answers = last && asked.length ? sharedRequests(l.agent, lines, asked) : []
+    const answers =
+      thread && last && asked.length
+        ? sharedRequests(l.agent, transcriptLines(thread.transcript), asked)
+        : []
     const header = (id: string) =>
       resultHeader(
         "Result",
@@ -391,10 +611,19 @@ async function sweepRequests(
   store: MessageStore,
   quiet: Map<string, number>,
   found: Map<string, Thread | undefined>,
+  turns: Map<string, TurnRead>,
+  missing: Map<string, number>,
 ) {
   const open = store.openRequests(address(from), Date.now() - MAX_AGE_MS)
+  const openIds = new Set(open.map((r) => r.message_id))
+  for (const id of turns.keys()) if (!openIds.has(id)) turns.delete(id)
+  for (const id of missing.keys()) if (!openIds.has(id)) missing.delete(id)
   if (!open.length) return false
   const profiles = allowedProfiles(config)
+  // A recipient that quit is done with the request, whatever its turn shows
+  const running = await runningAddresses(
+    profiles.filter((p) => open.some((r) => r.to.startsWith(`${profileKey(p)}:`))),
+  )
   const groups = new Map<
     string,
     { to: Thread; ids: string[]; answer?: { how: Ending; text: string } }
@@ -404,18 +633,25 @@ async function sweepRequests(
       found.set(r.to, listThreads(profiles, { ids: new Set([r.to]) }).threads[0])
     const to = found.get(r.to)
     if (to?.agent !== "claude" && to?.agent !== "codex") continue
-    const lines = transcriptLines(to.transcript)
-    const range = requestTurnRange(to.agent, lines, r.message_id)
-    const turn = range && lines.slice(range.start, range.end)
-    const last = turn && lastMessage(to.agent, turn)
-    const finished = !!last && turnEnded(to.agent, turn.join("\n"))
+    const read = readTurn(to.agent, to.transcript, r.message_id, turns.get(r.message_id))
+    if (read) turns.set(r.message_id, read)
+    const turn = read?.turn
+    // Missing from one listing may be a pane between commands, so it must stay missing
+    const gone = running && !running.has(r.to) ? (missing.get(r.message_id) ?? 0) + 1 : 0
+    missing.set(r.message_id, gone)
+    const exited = gone >= QUIET_SWEEPS
+    const end = turn && turnEnd(to.agent, turn.join("\n"), Date.now(), exited)
+    const finished = !!end
     const wasQuiet = quiet.get(r.message_id) ?? 0
     quiet.set(r.message_id, finished ? wasQuiet + 1 : 0)
-    const how = ending(false, finished, wasQuiet)
-    const key = range ? `${r.to}:${range.end}` : r.message_id
+    const how = ending(exited, finished, wasQuiet)
+    const key = read?.endOffset === undefined ? r.message_id : `${r.to}:${read.endOffset}`
     const group = groups.get(key) ?? { to, ids: [] }
     group.ids.push(r.message_id)
-    if (how && !group.answer) group.answer = { how, text: resultText(how, to.sessionId, last) }
+    if (how && !group.answer) {
+      const last = end === "complete" && turn ? lastMessage(to.agent, turn) : undefined
+      group.answer = { how, text: resultText(how, to.sessionId, last, end) }
+    }
     groups.set(key, group)
   }
   for (const { to, ids, answer } of groups.values()) {
@@ -447,11 +683,13 @@ export async function sweep(
   blocked = new Map<string, number>(),
   found = new Map<string, Thread | undefined>(),
   attaching = new Set<string>(),
+  turns = new Map<string, TurnRead>(),
+  missing = new Map<string, number>(),
 ) {
   const store = new MessageStore()
   try {
     const launches = await sweepLaunches(config, from, store, quiet, blocked, attaching)
-    const requests = await sweepRequests(config, from, store, quiet, found)
+    const requests = await sweepRequests(config, from, store, quiet, found, turns, missing)
     return launches || requests
   } finally {
     store.close()
@@ -496,12 +734,16 @@ export function watchResults(config: Config, from: Thread, attachLaunch?: string
   const quiet = new Map<string, number>()
   const blocked = new Map<string, number>()
   const found = new Map<string, Thread | undefined>()
+  const turns = new Map<string, TurnRead>()
+  const missing = new Map<string, number>()
   void (async () => {
     try {
       for (let errors = 0; ;) {
         const revision = watch.revision
         try {
-          if (!(await sweep(config, from, quiet, blocked, found, watch.attaching))) {
+          if (
+            !(await sweep(config, from, quiet, blocked, found, watch.attaching, turns, missing))
+          ) {
             // A call during the sweep may have added work after the store was read.
             if (revision !== watch.revision) continue
             break

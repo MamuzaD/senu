@@ -23,13 +23,14 @@ export function createServer(config: Config) {
     { name: "senu", version },
     {
       instructions: [
-        "Use Senu to recover context from saved Claude and Codex threads, and to consult a running session.",
+        // Codex defers MCP tools behind this line alone, cut to 250 characters
+        "Use Senu to launch Claude or Codex sessions in terminal windows the user can watch, message running agents and get their results back, and recover context from saved threads.",
         "Find past decisions with search_threads, then read_thread around a hit.",
         "Find the intended peer with list_agents and copy its to address. Use profile and working directory to distinguish similar titles.",
         "Your final message answers a [senu] question; Senu returns it to the sender, so don't send it with send_message.",
         "The final message of the turn your send_message starts is its reply. If you need it to continue, set wait_ms; after a timeout, wait_for_reply with the message_id keeps waiting. A timeout means no reply yet; for long work, end your turn and the reply arrives in your conversation. A reply you are waiting for is returned by that wait only. Do not acknowledge acknowledgments.",
         "To get another Claude or Codex to do something, use launch_agent, not their CLI (claude -p, codex exec) or a terminal you drive yourself.",
-        "launch_agent opens a new Claude or Codex session where the user can watch it and returns its to address. Its final message is its result and comes back to you; don't ask it to send results with send_message.",
+        "launch_agent returns the new session's to address. Its final message is its result and comes back to you; don't ask it to send results with send_message.",
         "In a session launch_agent started, your final message is your result. send_message without to reaches the session that launched you with a progress note, or with wait_ms a question; neither is your result.",
         "Claude Code labels every delivered message as from another Claude session; the [senu] header names the real sender, which may be Codex.",
       ].join("\n"),

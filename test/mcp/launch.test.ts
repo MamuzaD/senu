@@ -5,6 +5,7 @@ import { join } from "node:path"
 
 import {
   awaitResult,
+  callerPane,
   checkCodexModel,
   claudeCeiling,
   claudeMode,
@@ -133,6 +134,28 @@ test("tmux keeps the pane before the agent starts in it", () => {
     "--",
     "go",
   ])
+})
+
+test("a caller sharing its title with other windows launches when they share a session", () => {
+  const live = (paneId: string, session: string, windowIndex: number) => ({
+    state: "idle" as const,
+    paneId,
+    windowId: `@${windowIndex}`,
+    windowIndex,
+    session,
+  })
+  const placed = live("%9", "work", 9)
+  expect(callerPane(placed, [], "Count TODOs", "rex")).toBe(placed)
+  const shared = [live("%1", "senu", 1), live("%5", "senu", 5)]
+  expect(callerPane(undefined, shared, "Count TODOs", "rex")).toBe(shared[0]!)
+  expect(() =>
+    callerPane(undefined, [shared[0]!, live("%2", "other", 2)], "Count TODOs", "rex"),
+  ).toThrow(
+    `Can't tell which rex window runs the caller: senu:1, other:2 all show its title "Count TODOs"`,
+  )
+  expect(() => callerPane(undefined, [], "Count TODOs", "rex")).toThrow(
+    "Launching needs the caller to run in a rex pane",
+  )
 })
 
 test("rex run flags go before the command", () => {
