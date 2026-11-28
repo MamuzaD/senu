@@ -120,7 +120,7 @@ test("MCP client initializes, discovers tools, and receives an error for an unkn
   await server.connect(a)
   await client.connect(b)
   try {
-    expect(client.getInstructions()).toContain("Your final message answers a [senu] question")
+    expect(client.getInstructions()).toContain("the reply to a question whose header says so")
     const [first] = client.getInstructions()!.split("\n")
     expect(first!.length).toBeLessThan(250)
     expect(first).toContain("launch Claude or Codex sessions")
