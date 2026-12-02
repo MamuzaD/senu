@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { RGBA } from "@opentui/core"
 
 import type { Canvas } from "~/ui/canvas.tsx"
-import { axisLine, barLayout, stackedBars } from "~/usage/chart.ts"
+import { axisLine, barLayout, multiStackedBars, stackedBars } from "~/usage/chart.ts"
 
 const low = RGBA.fromHex("#0000ff")
 const high = RGBA.fromHex("#ff8000")
@@ -57,6 +57,58 @@ describe("stackedBars", () => {
   test("nothing to draw leaves the canvas empty", () => {
     const c = stackedBars([{ lower: 0, upper: 0 }], 4, 2, low, high)
     expect(c.cells.flat().every((cell) => cell === null)).toBe(true)
+  })
+})
+
+describe("multiStackedBars", () => {
+  test("adjacent same-colour segments draw as one solid bar", () => {
+    const col = columnTopDown(
+      multiStackedBars(
+        [
+          { values: [1], fg: high },
+          { values: [3], fg: high },
+        ],
+        1,
+        2,
+      ),
+      0,
+    )
+    expect(col.map((c) => c?.ch)).toEqual(["█", "█"])
+    expect(col.every((c) => c?.fg.equals(high) && c.bg == null)).toBe(true)
+  })
+
+  test("a partial top cell spanning multiple segments leaves background transparent", () => {
+    // 2 slots: slot 0 is max (16), slot 1 has low=2 + high=2 (total 4 -> 4/16 = 4 eighths = ▄)
+    const c = multiStackedBars(
+      [
+        { values: [16, 2], fg: low },
+        { values: [0, 2], fg: high },
+      ],
+      2,
+      2,
+    )
+    const [top, bottom] = columnTopDown(c, 1)
+    expect(top).toBeNull()
+    expect(bottom?.ch).toBe("▄")
+    expect(bottom?.fg.equals(high)).toBe(true)
+    expect(bottom?.bg).toBeNull()
+  })
+
+  test("three segments sharing a full cell hand off from first to top colour", () => {
+    const midColor = RGBA.fromHex("#00d787")
+    const c = multiStackedBars(
+      [
+        { values: [2], fg: low },
+        { values: [2], fg: midColor },
+        { values: [4], fg: high },
+      ],
+      1,
+      1,
+    )
+    const [cell] = columnTopDown(c, 0)
+    expect(cell?.ch).toBe("▂")
+    expect(cell?.fg.equals(low)).toBe(true)
+    expect(cell?.bg?.equals(high)).toBe(true)
   })
 })
 

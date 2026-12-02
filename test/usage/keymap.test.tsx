@@ -40,14 +40,24 @@ test("usage popup keymap switches views, ranges, and breakdowns", async () => {
   act(() => t.mockInput.pressKey("C", { shift: true }))
   await act(() => t.renderOnce())
   expect(t.captureCharFrame()).toContain("today  7d  30d")
+  expect(t.captureCharFrame()).toContain("hourly cost")
   expect(t.captureCharFrame()).toContain(
-    "←/→ range · ↑/↓ breakdown · c limits · r refresh · q quit",
+    "←/→ range · ↑/↓ breakdown · m cost/tok · c limits · r refresh · q quit",
   )
   expect(underlined()).toContain("today")
+
+  act(() => t.mockInput.pressKey("m"))
+  await act(() => t.renderOnce())
+  expect(t.captureCharFrame()).toContain("hourly tokens")
 
   act(() => t.mockInput.pressArrow("right"))
   await act(() => t.renderOnce())
   expect(underlined()).toContain("7d")
+  expect(t.captureCharFrame()).toContain("daily tokens")
+
+  act(() => t.mockInput.pressKey("M", { shift: true }))
+  await act(() => t.renderOnce())
+  expect(t.captureCharFrame()).toContain("daily cost")
 
   act(() => t.mockInput.pressKey("]"))
   await act(() => t.renderOnce())

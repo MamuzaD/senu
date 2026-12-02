@@ -32,7 +32,7 @@ import {
   spawnBackgroundRefresh,
   withFailure,
 } from "./cache.ts"
-import { axis, stackedBars } from "./chart.ts"
+import { axis, multiStackedBars } from "./chart.ts"
 import {
   BAR_WIDTH,
   INDENT,
@@ -426,6 +426,7 @@ export function sceneTime(scene: UsageScene, at = new Date()): SceneTime {
 }
 
 export type Breakdown = "profile" | "model"
+export type ChartMetric = "cost" | "tokens"
 export const BREAKDOWNS: readonly Breakdown[] = ["profile", "model"]
 const BREAKDOWN_LABEL: Record<Breakdown, string> = { profile: "by profile", model: "by model" }
 const COST_FIXED_ROWS = 9
@@ -459,6 +460,7 @@ export function CostView({
   watching,
   days,
   breakdown,
+  metric = "cost",
   dots,
   right,
   rows,
@@ -468,6 +470,7 @@ export function CostView({
   watching: boolean[]
   days: RangeDays
   breakdown: Breakdown
+  metric?: ChartMetric
   dots: string
   right: number
   rows: number
@@ -482,16 +485,22 @@ export function CostView({
   const scanning = watching.some(Boolean)
 
   const buckets = known[0]?.buckets ?? []
-  const stacks = buckets.map((_, i) => {
-    const stack = { lower: 0, upper: 0 }
-    totals.forEach((r, p) => {
-      const v = r?.buckets[i]?.costUsd ?? 0
-      if (profiles[p]!.kind === "codex") stack.lower += v
-      else stack.upper += v
-    })
-    return stack
-  })
-  const peak = Math.max(0, ...stacks.map((s) => s.lower + s.upper))
+  const kindOrder: Record<Profile["kind"], number> = { codex: 0, claude: 1, antigravity: 2 }
+  const series = profiles
+    .map((profile, p) => ({
+      order: kindOrder[profile.kind],
+      index: p,
+      fg: kindColor(profile.kind),
+      values: buckets.map((_, i) => {
+        const b = totals[p]?.buckets[i]
+        return metric === "tokens" ? (b?.tokens ?? 0) : (b?.costUsd ?? 0)
+      }),
+    }))
+    .toSorted((a, b) => a.order - b.order || a.index - b.index)
+  const peak = Math.max(
+    0,
+    ...buckets.map((_, i) => series.reduce((n, s) => n + (s.values[i] ?? 0), 0)),
+  )
 
   const models = new Map<
     string,
@@ -520,8 +529,10 @@ export function CostView({
       models.set(key, held)
     }
   })
-  const ranked = [...models.values()].toSorted(
-    (a, b) => (b.cost ?? 0) - (a.cost ?? 0) || b.tokens - a.tokens,
+  const ranked = [...models.values()].toSorted((a, b) =>
+    metric === "tokens"
+      ? b.tokens - a.tokens || (b.cost ?? 0) - (a.cost ?? 0)
+      : (b.cost ?? 0) - (a.cost ?? 0) || b.tokens - a.tokens,
   )
 
   const idle = (r: RangeTotals | null) => r != null && r.tokens === 0
@@ -538,7 +549,7 @@ export function CostView({
   )
   const contentWidth = right + 1 - 2 * INDENT.length
   const chartWidth = contentWidth
-  const chart = stackedBars(stacks, chartWidth, chartRows, colors.codex, colors.claude)
+  const chart = multiStackedBars(series, chartWidth, chartRows)
 
   const oldest = known.length ? Math.min(...todays.map((t) => t?.updatedAt ?? Infinity)) : null
   const status = scanning
@@ -563,8 +574,11 @@ export function CostView({
     `${formatTokens(tokens)} tok`,
     ...(unpriced ? [`${formatTokens(unpriced)} unpriced`] : []),
   ].join(" · ")
-  const title = days === 1 ? "hourly cost" : "daily cost"
-  const peakText = peak ? `peak ${money(peak)}` : ""
+  const unit = metric === "tokens" ? "tokens" : "cost"
+  const title = days === 1 ? `hourly ${unit}` : `daily ${unit}`
+  const peakText = peak
+    ? `peak ${metric === "tokens" ? `${formatTokens(peak)} tok` : money(peak)}`
+    : ""
 
   return (
     <box flexDirection="column" flexShrink={0}>
@@ -653,7 +667,10 @@ export function CostView({
                   <>
                     <span fg={colors.fg}>{money(r.costUsd).padStart(10)}</span>
                     <span fg={colors.muted}>
-                      {percent(r.costUsd ?? 0, cost ?? 0).padStart(SHARE_COLS)}
+                      {(metric === "tokens"
+                        ? percent(r.tokens, tokens)
+                        : percent(r.costUsd ?? 0, cost ?? 0)
+                      ).padStart(SHARE_COLS)}
                     </span>
                     <span fg={colors.dim}>{`${formatTokens(r.tokens)} tok`.padStart(10)}</span>
                   </>
@@ -683,7 +700,12 @@ export function CostView({
                   {(m.cost == null ? "unpriced" : money(m.cost)).padStart(10)}
                 </span>
                 <span fg={colors.muted}>
-                  {(m.cost == null ? "—" : percent(m.cost, cost ?? 0)).padStart(SHARE_COLS)}
+                  {(metric === "tokens"
+                    ? percent(m.tokens, tokens)
+                    : m.cost == null
+                      ? "—"
+                      : percent(m.cost, cost ?? 0)
+                  ).padStart(SHARE_COLS)}
                 </span>
                 <span fg={colors.dim}>{`${formatTokens(m.tokens)} tok`.padStart(10)}</span>
               </Line>
@@ -759,6 +781,8 @@ const costKeys: HintBinding[] = [
   { key: "shift+j", cmd: "toggle-breakdown" },
   { key: "k", cmd: "toggle-breakdown" },
   { key: "shift+k", cmd: "toggle-breakdown" },
+  { key: "m", cmd: "toggle-metric", desc: "m cost/tok" },
+  { key: "shift+m", cmd: "toggle-metric" },
   { key: "c", cmd: "toggle-view", desc: "c limits" },
   { key: "shift+c", cmd: "toggle-view" },
   { key: "t", cmd: "toggle-view" },
@@ -906,6 +930,7 @@ export function UsagePopup({
   const [view, setView] = useState<View>("limits")
   const [range, setRange] = useState(0)
   const [breakdown, setBreakdown] = useState<Breakdown>("profile")
+  const [metric, setMetric] = useState<ChartMetric>("cost")
   const [gaze, setGaze] = useState<number | null>(null)
   /** senu's latest flight: from a screen point to a profile's perch, or back to the snag when null. */
   const [travel, setTravel] = useState<{ from: Point; to: number | null; at: number } | null>(null)
@@ -937,6 +962,10 @@ export function UsagePopup({
         {
           name: "toggle-breakdown",
           run: () => setBreakdown((b) => (b === "profile" ? "model" : "profile")),
+        },
+        {
+          name: "toggle-metric",
+          run: () => setMetric((m) => (m === "cost" ? "tokens" : "cost")),
         },
       ],
     }),
@@ -1104,6 +1133,7 @@ export function UsagePopup({
             watching={watchingToday}
             days={RANGE_DAYS[range]!}
             breakdown={breakdown}
+            metric={metric}
             dots={dots}
             right={right}
             rows={costRows}

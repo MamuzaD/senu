@@ -54,7 +54,11 @@ const idle: Today = {
 let destroy: (() => void) | null = null
 afterEach(() => destroy?.())
 
-async function frame(days: RangeDays, breakdown: Breakdown = "profile"): Promise<string> {
+async function frame(
+  days: RangeDays,
+  breakdown: Breakdown = "profile",
+  metric: "cost" | "tokens" = "cost",
+): Promise<string> {
   const t = await testRender(
     <CostView
       profiles={profiles}
@@ -62,6 +66,7 @@ async function frame(days: RangeDays, breakdown: Breakdown = "profile"): Promise
       watching={[false, false, false]}
       days={days}
       breakdown={breakdown}
+      metric={metric}
       dots="..."
       right={95}
       rows={24}
@@ -98,4 +103,12 @@ test("each range labels as many bars as fit", async () => {
   expect(await frame(7)).toMatch(/Tue 1\s+Wed 2\s+Thu 3\s+Fri 4\s+Sat 5\s+Sun 6\s+Mon 7/)
   expect(await frame(1)).toMatch(/00h\s+03h\s+06h/)
   expect(await frame(30)).toMatch(/Sep 7\s+Sep 14\s+Sep 21\s+Sep 30\s*\n/)
+})
+
+test("tokens metric switches chart title, peak, and share to tokens", async () => {
+  const f = await frame(1, "profile", "tokens")
+  expect(f).toContain("hourly tokens")
+  expect(f).toContain("peak 3k tok")
+  expect(f).toMatch(/Codex  · work\s+\$10\.00\s+50%\s+1M tok/)
+  expect(f).toMatch(/Claude · personal\s+\$30\.00\s+50%\s+1M tok/)
 })
