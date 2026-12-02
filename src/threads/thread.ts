@@ -47,6 +47,7 @@ export function listThreads(profiles: Profile[], only?: Only): Listed {
   const threads: Thread[] = []
   const failed: Listed["failed"] = []
   for (const p of profiles) {
+    if (p.kind === "antigravity") continue
     try {
       const list = { codex: codexThreads, claude: claudeThreads, opencode: opencodeThreads }[p.kind]
       threads.push(...list(p, only))

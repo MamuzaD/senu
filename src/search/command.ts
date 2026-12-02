@@ -65,7 +65,7 @@ export async function searchCommand(args: string[], config: Config): Promise<num
       console.log(
         JSON.stringify({
           profiles: allowedProfiles(config, process.env, options.profile, true)
-            .filter((p) => p.kind !== "opencode")
+            .filter((p) => p.kind === "claude" || p.kind === "codex")
             .map(profileKey),
         }),
       )

@@ -152,7 +152,7 @@ export async function searchThreads(
   if (options.role && !["user", "assistant", "tool", "all"].includes(options.role))
     throw new UsageError("Invalid role")
   const profiles = allowedProfiles(config, env, options.profile, terminal).filter(
-    (p) => p.kind !== "opencode",
+    (p) => p.kind === "claude" || p.kind === "codex",
   )
   const failed: { path: string; error: string }[] = []
   const transcripts: { p: Profile; path: string; size: number }[] = []

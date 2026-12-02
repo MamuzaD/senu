@@ -14,7 +14,9 @@ test("usage commands exclude OpenCode profiles instead of fetching Claude usage"
     expect(await usageCommand(["refresh", "opencode-only"], config)).toBe(2)
     expect(await usageCommand(["today", "opencode-only", "--json"], config)).toBe(2)
     expect(await usageCommand([], config)).toBe(0)
-    expect(log).toHaveBeenLastCalledWith("no profiles with usage support (Codex or Claude)")
+    expect(log).toHaveBeenLastCalledWith(
+      "no profiles with usage support (Codex, Claude, or Antigravity)",
+    )
   } finally {
     log.mockRestore()
     error.mockRestore()

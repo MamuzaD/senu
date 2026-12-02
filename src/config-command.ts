@@ -19,7 +19,7 @@ const quote = (s: string) => JSON.stringify(s)
 export function configToml(config: Config): string {
   const { usage, threads, sound, privacy, profiles } = config
   return [
-    "# Profiles: codex, claude, or opencode. Default homes follow CODEX_HOME and XDG_DATA_HOME.",
+    "# Profiles: codex, claude, opencode, or antigravity. Default homes follow CODEX_HOME and XDG_DATA_HOME.",
     ...profiles.flatMap((p) => [
       "[[profiles]]",
       `kind = ${quote(p.kind)}`,

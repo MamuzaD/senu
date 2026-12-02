@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 export const home = homedir()
 
@@ -7,6 +8,15 @@ export function expandHome(path: string): string {
   if (path === "~") return home
   if (path.startsWith("~/")) return join(home, path.slice(2))
   return path
+}
+
+/** `path` with symlinks resolved, or just made absolute when it doesn't exist. */
+export function canonical(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
 }
 
 export const configDir = join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "senu")

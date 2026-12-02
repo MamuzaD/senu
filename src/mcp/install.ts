@@ -93,7 +93,7 @@ export async function installCommand(
 ): Promise<number> {
   let failed = false
   for (const p of config.profiles) {
-    if (p.kind === "opencode") continue
+    if (p.kind !== "claude" && p.kind !== "codex") continue
     let status = "registered"
     try {
       if (!existsSync(p.home)) status = "skipped, no such folder"

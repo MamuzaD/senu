@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs"
 import { basename } from "node:path"
 
-import type { Config } from "~/config.ts"
+import type { Config, Profile } from "~/config.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/usage/cache.ts"
 
@@ -100,7 +100,7 @@ export function readThread(
       throw new UsageError("Context flags require --line")
   }
   const profiles = allowedProfiles(config, env, options.profile, terminal).filter(
-    (p) => p.kind !== "opencode",
+    (p): p is Profile & { kind: "claude" | "codex" } => p.kind === "claude" || p.kind === "codex",
   )
   let found
   for (const p of profiles) {

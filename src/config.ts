@@ -54,12 +54,13 @@ const threadsSchema = z
     raiseGhosttyTab: t.raise_ghostty_tab,
   }))
 
-const KINDS = ["codex", "claude", "opencode"] as const
+const KINDS = ["codex", "claude", "opencode", "antigravity"] as const
 // Functions, not strings: opencodeHome reads XDG_DATA_HOME when called.
 const kindHomes: Record<ProfileKind, () => string> = {
   codex: () => join(home, ".codex"),
   claude: () => join(home, ".claude"),
   opencode: opencodeHome,
+  antigravity: () => join(home, ".gemini", "antigravity-cli"),
 }
 
 const profileSchema = z
@@ -94,10 +95,15 @@ const profileSchema = z
   })
 
 function defaultProfiles(): Profile[] {
+  const agyHome = kindHomes.antigravity()
   return [
     { kind: "codex", name: "default", home: process.env.CODEX_HOME || kindHomes.codex() },
     { kind: "claude", name: "default", home: kindHomes.claude() },
     { kind: "opencode", name: "default", home: kindHomes.opencode() },
+    // agy makes this folder on its first run; before that there's no profile to show.
+    ...(existsSync(agyHome)
+      ? [{ kind: "antigravity" as const, name: "default", home: agyHome }]
+      : []),
   ]
 }
 
@@ -137,7 +143,7 @@ const configSchema = z.object({
 
 export type ProfileKind = (typeof KINDS)[number]
 export type Profile = z.output<typeof profileSchema>
-export type UsageProfile = Profile & { kind: "codex" | "claude" }
+export type UsageProfile = Profile & { kind: "codex" | "claude" | "antigravity" }
 export const hasUsage = (p: Profile): p is UsageProfile => p.kind !== "opencode"
 export type UsageScene = z.output<typeof scene>
 export type ThreadsConfig = z.output<typeof threadsSchema>

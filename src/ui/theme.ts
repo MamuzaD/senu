@@ -12,6 +12,7 @@ export const colors = {
   claude: indexed(208),
   codex: indexed(39),
   opencode: indexed(141),
+  antigravity: hex("#8ab4f8"),
   good: indexed(76),
   warn: indexed(214),
   bad: indexed(160),
@@ -42,6 +43,7 @@ export const icons = {
   codex: "\u{EC81}", // Nerd Font cod-openai
   claude: "\u{EC82}", // Nerd Font cod-claude
   opencode: "\u{F121}", // Nerd Font fa-code
+  antigravity: "\u{F0AE2}", // Nerd Font md-star_four_points
   message: "\u{EA6B}", // Nerd Font cod-comment
   host: "\u{F233}", // Nerd Font fa-server
 }

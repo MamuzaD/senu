@@ -482,6 +482,7 @@ function dedupe(records: UsageRecord[]): UsageRecord[] {
 }
 
 function scanProfileFiles(p: Profile, startMs: number): UsageRecord[][] {
+  if (p.kind === "antigravity") return []
   const loaded = readJson(scanPath(p)) as ScanCache | null
   const cache: ScanCache =
     loaded?.version === SCAN_CACHE_VERSION ? loaded : { version: SCAN_CACHE_VERSION, files: {} }

@@ -16,13 +16,23 @@ import { profileKey } from "~/profiles.ts"
 
 export { profileKey } from "~/profiles.ts"
 
+import { fetchAntigravity } from "./antigravity.ts"
 import { fetchClaude } from "./claude.ts"
 import { fetchCodex } from "./codex.ts"
 import { nowSeconds, type Snapshot } from "./types.ts"
 
-const FRESH_TTL_SECONDS: Record<Profile["kind"], number> = { codex: 60, claude: 300 }
+const FRESH_TTL_SECONDS: Record<Profile["kind"], number> = {
+  codex: 60,
+  claude: 300,
+  antigravity: 300,
+}
 const STALE_MAX_AGE_SECONDS = 15 * 60
-const LOCK_TTL_SECONDS = 15
+// A headless agy can take its whole 15 s timeout plus shutdown; the HTTP fetches can't.
+const LOCK_TTL_SECONDS: Record<Profile["kind"], number> = {
+  codex: 15,
+  claude: 15,
+  antigravity: 30,
+}
 
 const usageDir = join(cacheDir, "usage")
 
@@ -52,7 +62,7 @@ export const withFailure = (entry: CacheEntry): Snapshot =>
     : { ...entry.snapshot, refreshError: entry.failure ?? null }
 
 /** Stores a fetch and returns what to show for it: a failed one leaves the last good limits cached and notes its error beside them. */
-function writeCache(p: Profile, snapshot: Snapshot): Snapshot {
+export function writeCache(p: Profile, snapshot: Snapshot): Snapshot {
   const last = readCache(p)
   const entry: CacheEntry =
     !snapshot.ok && last?.snapshot.ok
@@ -76,7 +86,7 @@ export function fetchedLately(p: Profile): boolean {
   )
 }
 
-export function claimLockFile(path: string, ttlSeconds = LOCK_TTL_SECONDS): boolean {
+export function claimLockFile(path: string, ttlSeconds: number): boolean {
   mkdirSync(dirname(path), { recursive: true })
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -99,11 +109,13 @@ export function releaseLockFile(path: string) {
   } catch {}
 }
 
-export const claimLock = (p: Profile) => claimLockFile(lockPath(p))
+export const claimLock = (p: Profile) => claimLockFile(lockPath(p), LOCK_TTL_SECONDS[p.kind])
 export const releaseLock = (p: Profile) => releaseLockFile(lockPath(p))
 
 function fetchProfile(p: Profile): Promise<Snapshot> {
-  return p.kind === "codex" ? fetchCodex(p.home) : fetchClaude(p.home)
+  if (p.kind === "codex") return fetchCodex(p.home)
+  if (p.kind === "antigravity") return fetchAntigravity(p.home)
+  return fetchClaude(p.home)
 }
 
 /** Fetches and caches a snapshot. The caller must already hold the lock; it's released here. */
@@ -147,5 +159,31 @@ export async function getSnapshot(p: Profile): Promise<Snapshot> {
   }
 
   if (claimLock(p)) return refreshLocked(p)
+  // An Antigravity fetch starts a whole `agy`, so let the lock holder's fetch serve this one too.
+  if (p.kind === "antigravity") {
+    const shared = await awaitLockHolder(p, cached?.cachedAt)
+    if (shared) return shared
+    if (claimLock(p)) return refreshLocked(p)
+  }
   return writeCache(p, await fetchProfile(p))
+}
+
+const LOCK_POLL_MS = 200
+
+/** Waits while another process holds the profile's lock, then returns what it cached since
+ * `since` (seconds), or null when it gave up without caching anything. */
+async function awaitLockHolder(p: Profile, since = -Infinity): Promise<Snapshot | null> {
+  const deadline = Date.now() + LOCK_TTL_SECONDS[p.kind] * 1000
+  while (Date.now() < deadline && lockHeld(p)) await Bun.sleep(LOCK_POLL_MS)
+  const entry = readCache(p)
+  if (!entry) return null
+  return entry.cachedAt > since || (entry.failedAt ?? 0) > since * 1000 ? withFailure(entry) : null
+}
+
+function lockHeld(p: Profile): boolean {
+  try {
+    return Date.now() - statSync(lockPath(p)).mtimeMs < LOCK_TTL_SECONDS[p.kind] * 1000
+  } catch {
+    return false
+  }
 }

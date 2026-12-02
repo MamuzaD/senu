@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -31,7 +31,10 @@ describe("[[profiles]] config", () => {
         name: "default",
         home: "/custom/data/opencode",
       })
-      expect(defaults.filter(hasUsage).map((p) => p.kind)).toEqual(["codex", "claude"])
+      const hasAgy = existsSync(join(homedir(), ".gemini", "antigravity-cli"))
+      expect(defaults.filter(hasUsage).map((p) => p.kind)).toEqual(
+        hasAgy ? ["codex", "claude", "antigravity"] : ["codex", "claude"],
+      )
       const configured = loadConfig(write('[[profiles]]\nkind = "opencode"\nname = "local"\n'))
       expect(configured.profiles[0]?.home).toBe("/custom/data/opencode")
     } finally {
@@ -137,7 +140,7 @@ describe("config errors", () => {
     ["profiles = [1]", "profiles[0]: expected a table"],
     [
       '[[profiles]]\nkind = "claude"\nname = "a"\n[[profiles]]\nkind = "cursor"\nname = "b"',
-      "profiles[1].kind: expected one of codex, claude, opencode",
+      "profiles[1].kind: expected one of codex, claude, opencode, antigravity",
     ],
     ['[[profiles]]\nkind = "claude"', "profiles[0].name: expected a string"],
     ['[[profiles]]\nkind = "claude"\nname = ""', "profiles[0].name: expected a string"],

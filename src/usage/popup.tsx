@@ -308,9 +308,9 @@ export function ProfileSection({
   scanning: boolean
 }) {
   const { snapshot } = section
-  const codex = profile.kind === "codex"
-  const kindTitle = `${codex ? icons.codex : icons.claude} ${codex ? "Codex" : "Claude"} · `
-  const title = kindTitle + profile.name
+  const accent = kindColor(profile.kind)
+  const label = `${kindTitle(profile.kind)} · `
+  const title = label + profile.name
   const plan = snapshot?.planType ? ` · ${snapshot.planType}` : ""
   const lit = vision(section.landedAt)
   const glow = (fg: RGBA) => mix(fg, brand.gold, lit)
@@ -327,11 +327,11 @@ export function ProfileSection({
     <box flexDirection="column" flexShrink={0} marginTop={gapBefore}>
       <Line>
         <span fg={brand.gold}>{mark}</span>
-        <span fg={glow(codex ? colors.codex : colors.claude)} attributes={TextAttributes.BOLD}>
-          {kindTitle}
+        <span fg={glow(accent)} attributes={TextAttributes.BOLD}>
+          {label}
         </span>
         <span
-          fg={glow(codex ? colors.codex : colors.claude)}
+          fg={glow(accent)}
           attributes={TextAttributes.BOLD | (looked ? TextAttributes.UNDERLINE : 0)}
         >
           {profile.name}
@@ -444,13 +444,14 @@ function percent(part: number, whole: number): string {
   return share === 0 && part > 0 ? "<1%" : `${share}%`
 }
 const modelName = (m: string) => m.replace(/-\d{8}$/, "")
-const kindColor = (kind: Profile["kind"]) => (kind === "codex" ? colors.codex : colors.claude)
+const kindColor = (kind: Profile["kind"]) =>
+  kind === "codex" ? colors.codex : kind === "antigravity" ? colors.antigravity : colors.claude
 const kindTitle = (kind: Profile["kind"]) =>
-  kind === "codex" ? `${icons.codex} Codex` : `${icons.claude} Claude`
-const PROFILE_KIND_WIDTH = Math.max(
-  Bun.stringWidth(kindTitle("codex")),
-  Bun.stringWidth(kindTitle("claude")),
-)
+  kind === "codex"
+    ? `${icons.codex} Codex`
+    : kind === "antigravity"
+      ? `${icons.antigravity} Antigravity`
+      : `${icons.claude} Claude`
 
 export function CostView({
   profiles,
@@ -525,6 +526,10 @@ export function CostView({
 
   const idle = (r: RangeTotals | null) => r != null && r.tokens === 0
   const active = profiles.flatMap((_, p) => (idle(totals[p] ?? null) ? [] : [p]))
+  const profileKindWidth = Math.max(
+    0,
+    ...active.map((p) => Bun.stringWidth(kindTitle(profiles[p]!.kind))),
+  )
 
   const breakdownRows = Math.max(MIN_BREAKDOWN_ROWS, Math.min(MAX_BREAKDOWN_ROWS, profiles.length))
   const chartRows = Math.max(
@@ -637,7 +642,7 @@ export function CostView({
             const profile = profiles[p]!
             const r = totals[p]
             const kindLabel = kindTitle(profile.kind)
-            const name = `${kindLabel}${" ".repeat(PROFILE_KIND_WIDTH - Bun.stringWidth(kindLabel))} · ${profile.name}`
+            const name = `${kindLabel}${" ".repeat(profileKindWidth - Bun.stringWidth(kindLabel))} · ${profile.name}`
             const pad = " ".repeat(Math.max(1, nameWidth - Bun.stringWidth(name) - 2))
             return (
               <Line key={`${profile.kind}:${profile.name}`}>
