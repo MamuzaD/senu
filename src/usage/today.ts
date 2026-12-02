@@ -18,6 +18,7 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 
+import { antigravityTranscripts } from "~/antigravity.ts"
 import type { UsageProfile as Profile } from "~/config.ts"
 import { cacheDir, selfCommand } from "~/paths.ts"
 
@@ -183,6 +184,7 @@ async function loadRates(): Promise<Rates | null> {
 }
 
 const UNPRICEABLE = new Set(["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"])
+const EFFORT_SUFFIX = /-(?:low|medium|high|xhigh|max)$/
 
 function lookupRate(rates: Rates, model: string): Rate | null {
   let key = model.trim().toLowerCase()
@@ -190,7 +192,14 @@ function lookupRate(rates: Rates, model: string): Rate | null {
   const bracket = key.indexOf("[")
   if (bracket !== -1) key = key.slice(0, bracket)
   if (!key || UNPRICEABLE.has(bareName(key))) return null
-  return rates[key] ?? null
+  if (rates[key]) return rates[key]!
+  // Antigravity appends effort tiers (`-medium`, `-high`) to Gemini/Claude models and LiteLLM keys Gemini under `gemini/`.
+  if (key.startsWith("gemini-") || key.startsWith("claude-")) {
+    const base = key.replace(EFFORT_SUFFIX, "")
+    if (base !== key && rates[base]) return rates[base]
+    if (key.startsWith("gemini-")) return rates[`gemini/${base}`] ?? null
+  }
+  return null
 }
 
 type UsageRecord = [
@@ -322,6 +331,25 @@ function parseCodexLine(line: string, state: CodexState): UsageRecord | null {
   return [ts, state.model, uncached, cached, creation, output, state.sessionId ? key : null]
 }
 
+function parseAntigravityLine(line: string): UsageRecord | null {
+  let rec: any
+  try {
+    rec = JSON.parse(line)
+  } catch {
+    return null
+  }
+  if (rec?.type !== "PLANNER_RESPONSE" || typeof rec.model !== "string" || !rec.model) return null
+  const ts = parseTs(rec.created_at)
+  if (Number.isNaN(ts)) return null
+  // Antigravity reports uncached input_tokens separately from cache_read_tokens.
+  const uncached = int(rec.input_tokens)
+  const cached = int(rec.cache_read_tokens)
+  const creation = int(rec.cache_creation_tokens)
+  const output = int(rec.output_tokens)
+  if (uncached + cached + creation + output === 0) return null
+  return [ts, rec.model, uncached, cached, creation, output, null]
+}
+
 interface FileEntry {
   /** File size in bytes and mtime in epoch ms at the last scan. */
   s: number
@@ -391,6 +419,7 @@ const CLAUDE_NEEDLE = Buffer.from('"usage"')
 const CODEX_NEEDLES = ['"token_count"', '"turn_context"', '"session_meta"'].map((n) =>
   Buffer.from(n),
 )
+const ANTIGRAVITY_NEEDLE = Buffer.from('"PLANNER_RESPONSE"')
 
 // Leave an unterminated final line for the next scan: the CLI may still be writing it.
 function readFile(
@@ -426,6 +455,10 @@ function readFile(
       if (kind === "claude") {
         if (!line.includes(CLAUDE_NEEDLE)) return
         const rec = parseClaudeLine(line.toString("utf8"))
+        if (rec && rec[0] >= sinceMs) records.push(rec)
+      } else if (kind === "antigravity") {
+        if (!line.includes(ANTIGRAVITY_NEEDLE)) return
+        const rec = parseAntigravityLine(line.toString("utf8"))
         if (rec && rec[0] >= sinceMs) records.push(rec)
       } else {
         if (!CODEX_NEEDLES.some((n) => line.includes(n))) return
@@ -482,12 +515,13 @@ function dedupe(records: UsageRecord[]): UsageRecord[] {
 }
 
 function scanProfileFiles(p: Profile, startMs: number): UsageRecord[][] {
-  if (p.kind === "antigravity") return []
   const loaded = readJson(scanPath(p)) as ScanCache | null
   const cache: ScanCache =
     loaded?.version === SCAN_CACHE_VERSION ? loaded : { version: SCAN_CACHE_VERSION, files: {} }
-  const root = join(p.home, p.kind === "claude" ? "projects" : "sessions")
-  const files = listFiles(root, startMs)
+  const files =
+    p.kind === "antigravity"
+      ? antigravityTranscripts(p.home).filter((f) => f.mtimeMs >= startMs)
+      : listFiles(join(p.home, p.kind === "claude" ? "projects" : "sessions"), startMs)
 
   const perFile: UsageRecord[][] = []
   for (const file of files) {

@@ -12,7 +12,7 @@ export const colors = {
   claude: indexed(208),
   codex: indexed(39),
   opencode: indexed(141),
-  antigravity: hex("#8ab4f8"),
+  antigravity: indexed(42),
   good: indexed(76),
   warn: indexed(214),
   bad: indexed(160),

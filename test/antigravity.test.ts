@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { antigravityEnv, antigravityLaunch } from "~/antigravity.ts"
+import {
+  antigravityCallerProfiles,
+  antigravityEnv,
+  antigravityLaunch,
+  antigravityTranscripts,
+} from "~/antigravity.ts"
 
 const SESSION = ["ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS"]
 
@@ -45,5 +50,30 @@ describe("antigravityLaunch", () => {
     expect(antigravityEnv(antigravityLaunch(defaultHome, caller), caller)).toEqual(settings)
     // Exported by the user, as without a keyring, it stays.
     expect(antigravityEnv(antigravityLaunch(defaultHome, user), user)).toEqual(user)
+  })
+})
+
+describe("antigravity profile folders", () => {
+  test("a symlinked app folder still lists its transcripts and owns its callers", () => {
+    const base = mkdtempSync(join(tmpdir(), "senu-agy-link-"))
+    try {
+      const real = join(base, "disk", "antigravity-cli")
+      const logs = join(real, "brain", "conv-1", ".system_generated", "logs")
+      mkdirSync(logs, { recursive: true })
+      writeFileSync(join(logs, "transcript.jsonl"), "{}\n")
+      mkdirSync(join(base, "linked", ".gemini"), { recursive: true })
+      const home = join(base, "linked", ".gemini", "antigravity-cli")
+      symlinkSync(real, home)
+      expect(antigravityTranscripts(home).map((t) => t.sessionId)).toEqual(["conv-1"])
+      const profiles = [{ kind: "antigravity" as const, name: "linked", home }]
+      const env = { HOME: base, ANTIGRAVITY_CONVERSATION_ID: "conv-1" }
+      expect(antigravityCallerProfiles(profiles, env)).toEqual(profiles)
+      // An id no profile holds matches none, whatever HOME says.
+      const homeMatch = { HOME: join(base, "linked"), ANTIGRAVITY_CONVERSATION_ID: "elsewhere" }
+      expect(antigravityCallerProfiles(profiles, homeMatch)).toEqual([])
+      expect(antigravityCallerProfiles(profiles, { HOME: join(base, "linked") })).toEqual(profiles)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })

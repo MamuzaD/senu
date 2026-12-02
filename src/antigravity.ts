@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 
 import type { Profile } from "~/config.ts"
@@ -105,4 +105,31 @@ export function antigravityCallerProfiles<T extends Profile>(
   const byHome = agy.filter((p) => canonical(antigravityGeminiDir(p.home)) === callerGemini)
   if (agy.length > 1 && callerGemini === canonical(DEFAULT_GEMINI_DIR)) return []
   return byHome
+}
+
+/** Every conversation transcript in a profile, one per brain folder. */
+export function antigravityTranscripts(
+  profileHome: string,
+): { sessionId: string; path: string; size: number; mtimeMs: number }[] {
+  const root = antigravityBrainDir(profileHome)
+  let rootReal: string
+  let dirs
+  try {
+    // Contained in the brain folder as resolved, so a symlinked app or brain folder still counts.
+    rootReal = realpathSync(root)
+    dirs = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const found = []
+  for (const dir of dirs) {
+    if (!dir.isDirectory()) continue
+    const path = join(root, dir.name, ".system_generated", "logs", "transcript.jsonl")
+    if (!isContainedIn(rootReal, path)) continue
+    try {
+      const st = statSync(path)
+      found.push({ sessionId: dir.name, path, size: st.size, mtimeMs: st.mtimeMs })
+    } catch {}
+  }
+  return found
 }

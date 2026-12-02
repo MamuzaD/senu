@@ -160,3 +160,72 @@ test("today, 7 and 30 days each count only their own days", () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("antigravity scan reads transcript.jsonl, skips transcript_full.jsonl, and keeps input separate from cache", () => {
+  const dir = mkdtempSync(join(tmpdir(), "senu-agy-today-"))
+  const home = join(dir, ".agy-school")
+  const logDir = join(home, "antigravity-cli", "brain", "conv-1", ".system_generated", "logs")
+  mkdirSync(logDir, { recursive: true })
+  const at = new Date()
+  at.setHours(12, 0, 0, 0)
+  const ts = at.toISOString()
+
+  const content =
+    JSON.stringify({
+      type: "USER_INPUT",
+      created_at: ts,
+      content: "hi",
+    }) +
+    "\n" +
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: ts,
+      model: "gemini-4-neon-medium",
+      input_tokens: 100,
+      cache_read_tokens: 40,
+      output_tokens: 10,
+    }) +
+    "\n"
+  writeFileSync(join(logDir, "transcript.jsonl"), content)
+  // Duplicate full transcript must not be double-counted.
+  writeFileSync(join(logDir, "transcript_full.jsonl"), content)
+
+  const script = `
+    import { scanToday } from "./src/usage/today.ts"
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      "gemini/gemini-4-neon": {
+        input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+        cache_read_input_token_cost: 0.0000001,
+      },
+      "other/gemini-4-neon": {
+        input_cost_per_token: 0.000009, output_cost_per_token: 0.000009,
+        cache_read_input_token_cost: 0.000009,
+      },
+    }))
+    const today = await scanToday({ kind: "antigravity", name: "school", home: process.env.FIXTURE_HOME }, new Date(process.env.FIXTURE_AT))
+    console.log(JSON.stringify(today))
+  `
+  try {
+    const run = Bun.spawnSync([process.execPath, "-e", script], {
+      env: {
+        ...process.env,
+        TZ: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        XDG_CACHE_HOME: join(dir, "cache"),
+        FIXTURE_HOME: home,
+        FIXTURE_AT: at.toISOString(),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(run.stderr.toString()).toBe("")
+    const today = JSON.parse(run.stdout.toString())
+    expect(today.tokens).toBe(150)
+    expect(today.cachedTokens).toBe(40)
+    expect(today.costUsd).toBeCloseTo(100e-6 + 40e-7 + 10 * 2e-6, 12)
+    expect(today.ranges[0].sessions).toBe(1)
+    expect(today.ranges[0].uncachedTokens).toBe(100)
+    expect(today.ranges[0].outputTokens).toBe(10)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
