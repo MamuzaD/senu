@@ -6,7 +6,7 @@ import { UsageError } from "./search.ts"
 
 const HELP = `usage: senu read [flags] <session>
 
-Prints a saved Claude or Codex thread for handing its context to another agent.
+Prints a saved Claude, Codex, or Antigravity thread for handing its context to another agent.
 
   --line n                  focus on a search-hit line (default context: 3 turns each side)
     -B, --before-context n  turns before the target

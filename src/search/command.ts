@@ -8,7 +8,7 @@ import { searchThreads, UsageError, type SearchOptions } from "./search.ts"
 const HELP = `usage: senu search [flags] [--] <text>
        senu search --list-profiles [--profile name|key]...
 
-Searches the titles and messages of saved Claude and Codex threads, newest first, as JSON.
+Searches the titles and messages of saved Claude, Codex, and Antigravity threads, newest first, as JSON.
 
   --threads                    only thread titles
   --messages                   only messages
@@ -65,7 +65,7 @@ export async function searchCommand(args: string[], config: Config): Promise<num
       console.log(
         JSON.stringify({
           profiles: allowedProfiles(config, process.env, options.profile, true)
-            .filter((p) => p.kind === "claude" || p.kind === "codex")
+            .filter((p) => p.kind !== "opencode")
             .map(profileKey),
         }),
       )

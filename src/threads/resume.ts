@@ -1,6 +1,7 @@
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 
+import { antigravityLaunch } from "~/antigravity.ts"
 import { opencodeHome, type ThreadsConfig } from "~/config.ts"
 import { home } from "~/paths.ts"
 import { mux } from "~/threads/live/mux.ts"
@@ -38,7 +39,18 @@ export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home"
       env: { XDG_DATA_HOME: dirname(t.home) },
     }
   }
-  if (t.agent === "antigravity") throw new ResumeError("Senu can't resume Antigravity threads yet")
+  if (t.agent === "antigravity") {
+    const { args, env, unset } = antigravityLaunch(t.home)
+    let cwd = home
+    if (t.cwd) {
+      try {
+        if (statSync(t.cwd).isDirectory()) cwd = t.cwd
+      } catch {}
+    }
+    // `env -u`, like Claude's, so a new window drops them too, not only a run in this terminal.
+    const agy = ["agy", ...args, "--resume", t.sessionId]
+    return { argv: ["env", ...unset.flatMap((k) => ["-u", k]), ...agy], cwd, env }
+  }
   return inProfile(
     { ...t, agent: t.agent },
     t.agent === "codex" ? ["resume", t.sessionId] : ["--resume", t.sessionId],

@@ -10,12 +10,7 @@ function wholeLines(path: string, from: "head" | "tail", bytes: number) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
     const buf = Bun.zstdDecompressSync(readFileSync(`${plain}.zst`))
-    const length = Math.min(bytes, buf.length)
-    return windowLines(
-      from === "head" ? buf.subarray(0, length) : buf.subarray(buf.length - length),
-      from,
-      buf.length > bytes,
-    )
+    return bufferLines(buf, from, bytes)
   }
   try {
     const size = fstatSync(fd).size
@@ -26,6 +21,15 @@ function wholeLines(path: string, from: "head" | "tail", bytes: number) {
   } finally {
     closeSync(fd)
   }
+}
+
+function bufferLines(buf: Buffer, from: "head" | "tail", bytes: number) {
+  const length = Math.min(bytes, buf.length)
+  return windowLines(
+    from === "head" ? buf.subarray(0, length) : buf.subarray(buf.length - length),
+    from,
+    buf.length > bytes,
+  )
 }
 
 function windowLines(buf: Buffer, from: "head" | "tail", more: boolean) {
@@ -55,6 +59,9 @@ export function records(text: string): Record<string, unknown>[] {
 
 export const headRecords = (path: string, bytes: number) =>
   records(wholeLines(path, "head", bytes).text)
+
+export const headRecordsFromBuffer = (buf: Buffer, bytes: number) =>
+  records(bufferLines(buf, "head", bytes).text)
 
 /** The byte window and `more` both refer to uncompressed transcript bytes. */
 export function readTailRecords(path: string, bytes: number) {

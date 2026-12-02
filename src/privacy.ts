@@ -1,17 +1,9 @@
-import { realpathSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 
+import { antigravityCallerProfiles } from "~/antigravity.ts"
 import type { Config, Profile } from "~/config.ts"
-import { home } from "~/paths.ts"
+import { canonical, home } from "~/paths.ts"
 import { profileKey, selectProfiles } from "~/profiles.ts"
-
-const canonical = (p: string) => {
-  try {
-    return realpathSync(p)
-  } catch {
-    return resolve(p)
-  }
-}
 
 /** Every caller sees every profile until `[privacy] restricted` names some. Then any restricted
  * or unrecognized signal wins over a personal signal. A caller with no agent signal is
@@ -24,28 +16,32 @@ export function allowedProfiles(
   terminal = false,
 ): Profile[] {
   const values = typeof narrow === "string" ? [narrow] : narrow
-  const signals: { kind: string; path: string }[] = []
-  if (env.CODEX_HOME || env.CODEX_THREAD_ID)
-    signals.push({ kind: "codex", path: env.CODEX_HOME || join(home, ".codex") })
+  const matched: Profile[][] = []
+  if (env.CODEX_HOME || env.CODEX_THREAD_ID) {
+    const path = canonical(env.CODEX_HOME || join(home, ".codex"))
+    matched.push(config.profiles.filter((p) => p.kind === "codex" && canonical(p.home) === path))
+  }
   if (
     env.CLAUDE_CONFIG_DIR ||
     env.CLAUDECODE ||
     env.CLAUDE_CODE_SESSION_ID ||
     env.CLAUDE_SESSION_ID
-  )
-    signals.push({ kind: "claude", path: env.CLAUDE_CONFIG_DIR || join(home, ".claude") })
+  ) {
+    const path = canonical(env.CLAUDE_CONFIG_DIR || join(home, ".claude"))
+    matched.push(config.profiles.filter((p) => p.kind === "claude" && canonical(p.home) === path))
+  }
+  // An agy agent's shells carry its conversation id. The language server address alone is also
+  // set in the Antigravity editor's own terminals, so it doesn't mark an agent.
+  if (env.ANTIGRAVITY_CONVERSATION_ID) matched.push(antigravityCallerProfiles(config.profiles, env))
   const restricted = config.privacy?.restricted ?? []
   if (!restricted.length) return selectProfiles(config.profiles, values)
-  const matched = signals.map((s) =>
-    config.profiles.filter((p) => p.kind === s.kind && canonical(p.home) === canonical(s.path)),
-  )
   const names = new Set(
     matched
       .flat()
       .filter((p) => restricted.includes(p.name))
       .map((p) => p.name),
   )
-  const unknown = (!signals.length && !terminal) || matched.some((ps) => !ps.length)
+  const unknown = (!matched.length && !terminal) || matched.some((ps) => !ps.length)
   const visible = config.profiles.filter((p) => {
     if (names.size) return names.has(p.name)
     return !unknown || restricted.includes(p.name)

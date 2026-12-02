@@ -1,11 +1,18 @@
 import { readFileSync } from "node:fs"
 import { basename } from "node:path"
 
+import { antigravitySessionId } from "~/antigravity.ts"
+import {
+  ANTIGRAVITY_HEAD_BYTES,
+  antigravityMessage,
+  inferAntigravityCwd,
+} from "~/threads/antigravity.ts"
 import { claudeMessage } from "~/threads/claude.ts"
 import { codexMessage } from "~/threads/codex.ts"
+import { headRecordsFromBuffer } from "~/threads/transcript.ts"
 
 export interface Job {
-  kind: "claude" | "codex"
+  kind: "claude" | "codex" | "antigravity"
   path: string
 }
 export interface Spec {
@@ -80,6 +87,8 @@ export function titleMatch(title: string, query: string): { exact: boolean; at: 
 }
 
 function toolText(kind: Job["kind"], r: any): string {
+  if (kind === "antigravity")
+    return r.type === "GENERIC" && typeof r.content === "string" ? r.content : ""
   if (kind === "codex")
     return r.type === "response_item" &&
       ["function_call_output", "custom_tool_call_output"].includes(r.payload?.type) &&
@@ -123,8 +132,19 @@ export function* entries(
   content: Buffer,
   keep: (line: string) => boolean = () => true,
 ): Generator<Entry> {
-  let session = basename(path).replace(/\.jsonl(?:\.zst)?$/, "")
+  let session =
+    kind === "antigravity"
+      ? antigravitySessionId(path)
+      : basename(path).replace(/\.jsonl(?:\.zst)?$/, "")
   let cwd = ""
+  let cwdInferred = kind !== "antigravity"
+  const currentCwd = () => {
+    if (!cwdInferred && !cwd) {
+      cwd = inferAntigravityCwd(headRecordsFromBuffer(content, ANTIGRAVITY_HEAD_BYTES))
+      cwdInferred = true
+    }
+    return cwd
+  }
   let skip = false
   let headed = false
   for (const [index, line] of content.toString("utf8").split("\n").entries()) {
@@ -148,15 +168,26 @@ export function* entries(
     session = r.sessionId ?? session
     cwd = typeof r.cwd === "string" ? r.cwd : cwd
     if (skip || r.isSidechain) continue
-    const m = kind === "claude" ? claudeMessage(r) : codexMessage(r)
-    const at = {
-      session,
-      cwd,
-      time: typeof r.timestamp === "string" ? r.timestamp : "",
-      line: index + 1,
-    }
+    const m =
+      kind === "claude"
+        ? claudeMessage(r)
+        : kind === "antigravity"
+          ? antigravityMessage(r)
+          : codexMessage(r)
     // A Claude user record can hold tool results and text typed while the tool ran, in that order
     const tool = toolText(kind, r)
+    if (!tool && !m) continue
+    const at = {
+      session,
+      cwd: currentCwd(),
+      time:
+        typeof r.timestamp === "string"
+          ? r.timestamp
+          : typeof r.created_at === "string"
+            ? r.created_at
+            : "",
+      line: index + 1,
+    }
     if (tool) yield { ...at, role: "tool", text: tool }
     if (m) yield { ...at, role: m.fromUser ? "user" : "assistant", text: m.text }
   }

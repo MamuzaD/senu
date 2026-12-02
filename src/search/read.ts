@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs"
 import { basename } from "node:path"
 
+import { antigravitySessionId } from "~/antigravity.ts"
 import type { Config, Profile } from "~/config.ts"
 import { allowedProfiles } from "~/privacy.ts"
 import { profileKey } from "~/usage/cache.ts"
@@ -73,8 +74,9 @@ export function renderThread(t: Thread): string {
   return out.join("\n\n") + "\n"
 }
 
-/** Names a session by its Claude file name or the whole id after a Codex rollout's timestamp */
-const named = (path: string, session: string) => {
+/** Names a session by its Claude file name, Antigravity brain folder, or Codex rollout id */
+const named = (path: string, session: string, kind: "claude" | "codex" | "antigravity") => {
+  if (kind === "antigravity") return antigravitySessionId(path) === session
   const stem = basename(path).replace(/\.jsonl(?:\.zst)?$/, "")
   return (stem.match(/^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)$/)?.[1] ?? stem) === session
 }
@@ -100,7 +102,7 @@ export function readThread(
       throw new UsageError("Context flags require --line")
   }
   const profiles = allowedProfiles(config, env, options.profile, terminal).filter(
-    (p): p is Profile & { kind: "claude" | "codex" } => p.kind === "claude" || p.kind === "codex",
+    (p): p is Profile & { kind: "claude" | "codex" | "antigravity" } => p.kind !== "opencode",
   )
   let found
   for (const p of profiles) {
@@ -111,7 +113,7 @@ export function readThread(
       if (existsSync(p.home)) throw e
       continue
     }
-    const path = paths.find((f) => named(f, options.session))
+    const path = paths.find((f) => named(f, options.session, p.kind))
     if (path) {
       found = { p, path }
       break

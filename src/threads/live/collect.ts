@@ -76,7 +76,7 @@ export const trustsState = (aiState: string, daemon: Daemon) =>
 // ------------------------------------------------------------------- labels
 
 /** Status glyphs and spinners agents put in front of the task in their title. */
-const TITLE_JUNK = /^[\s✳✻✽✶✢·•●○◯⏵➤➜»›*⠀-⣿]+/u
+const TITLE_JUNK = /^[\s✳✻✽✶✢·•●○◯⏵➤➜»›*◐-◓⠀-⣿]+/u
 
 /** The task an agent advertises in its title, or null if the title says nothing useful. */
 export function titleTask(title: string, agent: Agent, session: string): string | null {
@@ -89,6 +89,8 @@ export function titleTask(title: string, agent: Agent, session: string): string 
   } else if (agent === "opencode") {
     // OpenCode titles itself `OC | <session>`, or `OpenCode` before a session starts
     t = t.startsWith("OC | ") ? t.slice(5).trim() : t === "OpenCode" ? "" : t
+  } else if (agent === "antigravity") {
+    if (/^(?:antigravity|agy)$/i.test(t)) return null
   } else if (t === "Claude Code") return null
   return t && t !== session ? t : null
 }

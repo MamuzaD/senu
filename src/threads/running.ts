@@ -1,9 +1,26 @@
-import { readdirSync, readFileSync, realpathSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from "node:fs"
 import { basename, dirname, join } from "node:path"
 
+import {
+  antigravityBrainDir,
+  antigravityConvDir,
+  antigravityGeminiDir,
+  antigravityLogDir,
+  isValidAntigravitySessionId,
+} from "~/antigravity.ts"
 import type { Profile } from "~/config.ts"
 import { agentFromProcess, processArgv, run, type Pane } from "~/detect/panes.ts"
 import { launchedPanes } from "~/mcp/store.ts"
+import { canonical } from "~/paths.ts"
 import { profileKey } from "~/usage/cache.ts"
 
 import { codexThreadIdentities, type CodexThreadIdentity } from "./codex.ts"
@@ -55,6 +72,112 @@ export function parseLsof(
     }
   }
   return holders
+}
+
+const AGY_DB = /^(.+?)\.db(?:-shm|-wal)?$/
+const AGY_LOG = /^cli-\d+_\d+\.log$/
+const AGY_LOG_TAIL_BYTES = 128 << 10
+const AGY_LOG_MSG = /(?:Sending|Forwarding) user message to conversation ([0-9a-f-]{36})/g
+const AGY_LOG_CASCADE = /\bcascade_id:([0-9a-f-]{36})/g
+
+function lastMatch(text: string, re: RegExp): string | null {
+  let found: string | null = null
+  for (const m of text.matchAll(re)) found = m[1]!
+  return found
+}
+
+/** Reads the last `AGY_LOG_TAIL_BYTES` of an `agy` CLI log for its latest conversation ID. */
+export function lastAntigravityLogSession(path: string): string | null {
+  let fd: number
+  try {
+    fd = openSync(path, "r")
+  } catch {
+    return null
+  }
+  try {
+    const size = fstatSync(fd).size
+    const len = Math.min(size, AGY_LOG_TAIL_BYTES)
+    if (len <= 0) return null
+    const buf = Buffer.alloc(len)
+    const n = readSync(fd, buf, 0, len, size - len)
+    const text = buf.subarray(0, n).toString("utf8")
+    return lastMatch(text, AGY_LOG_MSG) ?? lastMatch(text, AGY_LOG_CASCADE)
+  } catch {
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** Parses `lsof -Fpn` output for `agy` processes holding `conversations/<id>.db*` or `log/cli-*.log` open. */
+export function parseAntigravityLsof(
+  out: string,
+  profileOf: (convDir: string) => string | undefined,
+  holders: SessionsByPid = new Map(),
+  profileOfLog?: (logDir: string) => string | undefined,
+  readLogSession: (path: string) => string | null = lastAntigravityLogSession,
+): SessionsByPid {
+  let pid = 0
+  const seen = new Set<string>()
+  const logs = new Map<number, { profile: string; path: string }>()
+  for (const line of out.split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1))
+    else if (line.startsWith("n") && pid) {
+      const path = line.slice(1)
+      const dir = dirname(path)
+      const name = basename(path)
+      const profile = profileOf(dir)
+      if (profile) {
+        const match = AGY_DB.exec(name)
+        if (match) {
+          const key = threadKey(profile, match[1]!)
+          const dedupe = `${pid}\0${key}`
+          if (!seen.has(dedupe)) {
+            seen.add(dedupe)
+            hold(holders, pid, key)
+          }
+        }
+        continue
+      }
+      if (profileOfLog && !logs.has(pid) && AGY_LOG.test(name)) {
+        const logProfile = profileOfLog(dir)
+        if (logProfile) logs.set(pid, { profile: logProfile, path })
+      }
+    }
+  }
+  // agy closes its SQLite .db* files when idle, so fall back to its always-open cli-*.log.
+  for (const [logPid, { profile, path }] of logs) {
+    if (holders.has(logPid)) continue
+    const sessionId = readLogSession(path)
+    if (sessionId) hold(holders, logPid, threadKey(profile, sessionId))
+  }
+  return holders
+}
+
+const LSOF = Bun.which("lsof") ?? (existsSync("/usr/sbin/lsof") ? "/usr/sbin/lsof" : "lsof")
+
+export function agyArgvSession(argv: string[]): string | null {
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!
+    const eq = /^--(?:conversation|resume)=(.+)$/.exec(a)
+    const candidate = eq
+      ? eq[1]!
+      : (a === "--conversation" || a === "--resume" || a === "-r") && argv[i + 1]
+        ? argv[i + 1]!
+        : null
+    if (candidate) return isValidAntigravitySessionId(candidate) ? candidate : null
+  }
+  return null
+}
+
+export function agyArgvGeminiDir(argv: string[]): string | null {
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!
+    const eq = /^--gemini_dir=(.+)$/.exec(a)
+    if (eq) return eq[1]!
+    if (a === "--gemini_dir" && argv[i + 1]) return argv[i + 1]!
+  }
+  return null
 }
 
 const lockDir = (home: string) => join(home, "thread-writer-locks")
@@ -288,13 +411,41 @@ export async function runningThreads(
     }
   }
   const profileByDir = new Map(codex.map((p) => [real(lockDir(p.home)), profileKey(p)]))
+  const agy = profiles.filter((p) => p.kind === "antigravity")
+  const agyProfileByDir = new Map(agy.map((p) => [real(antigravityConvDir(p.home)), profileKey(p)]))
+  const agyProfileByLogDir = new Map(
+    agy.map((p) => [real(antigravityLogDir(p.home)), profileKey(p)]),
+  )
   const procs = parseProcs((await run(["ps", "-axo", "pid=,ppid=,comm="])).out)
   // lsof checks every process's files unless given pids, which takes it ~400 ms
   const pids = locks.length ? codexPids(procs) : []
-  const lsof = pids.length
-    ? await run(["lsof", "-nP", "-a", "-p", pids.join(","), "-Fpn", "--", ...locks])
-    : { out: "" }
-  const holders = parseLsof(lsof.out, (dir) => profileByDir.get(dir), stillClaude(claude, procs))
+  const agyRunning = agy.length ? antigravityPids(procs) : []
+  const [lsof, agyLsof] = await Promise.all([
+    pids.length
+      ? run([LSOF, "-nP", "-a", "-p", pids.join(","), "-Fpn", "--", ...locks])
+      : Promise.resolve({ out: "" }),
+    agyRunning.length
+      ? run([LSOF, "-nP", "-a", "-p", agyRunning.join(","), "-Fpn"])
+      : Promise.resolve({ out: "" }),
+  ])
+  const holders = parseAntigravityLsof(
+    agyLsof.out,
+    (dir) => agyProfileByDir.get(dir),
+    parseLsof(lsof.out, (dir) => profileByDir.get(dir), stillClaude(claude, procs)),
+    (dir) => agyProfileByLogDir.get(dir),
+  )
+  for (const pid of agyRunning) {
+    if (holders.has(pid)) continue
+    const argv = processArgv(pid)
+    const sessionId = agyArgvSession(argv)
+    if (!sessionId) continue
+    const geminiDir = agyArgvGeminiDir(argv)
+    const candidates = geminiDir
+      ? agy.filter((p) => canonical(antigravityGeminiDir(p.home)) === canonical(geminiDir))
+      : agy
+    const owner = candidates.find((p) => existsSync(join(antigravityBrainDir(p.home), sessionId)))
+    if (owner) hold(holders, pid, threadKey(profileKey(owner), sessionId))
+  }
   const servers = codexServers(pids)
   const direct = new Map([...holders].filter(([pid]) => !servers.has(pid)))
   const live = panesFor(direct, procs, panes)
@@ -344,6 +495,15 @@ export function codexPids(
 ): number[] {
   return [...procs]
     .filter(([pid, p]) => agentFromProcess(p.command, () => argv(pid)) === "codex")
+    .map(([pid]) => pid)
+}
+
+export function antigravityPids(
+  procs: Map<number, Proc>,
+  argv: (pid: number) => string[] = processArgv,
+): number[] {
+  return [...procs]
+    .filter(([pid, p]) => agentFromProcess(p.command, () => argv(pid)) === "antigravity")
     .map(([pid]) => pid)
 }
 

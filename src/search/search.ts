@@ -2,9 +2,11 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { availableParallelism } from "node:os"
 import { join, relative, sep } from "node:path"
 
+import { antigravityTranscripts } from "~/antigravity.ts"
 import type { Config, Profile } from "~/config.ts"
 import { compiled } from "~/paths.ts"
 import { allowedProfiles } from "~/privacy.ts"
+import { antigravityThreads } from "~/threads/antigravity.ts"
 import { claudeThreads } from "~/threads/claude.ts"
 import { codexThreads } from "~/threads/codex.ts"
 import { profileKey } from "~/usage/cache.ts"
@@ -72,6 +74,7 @@ function files(root: string, base: string): string[] {
 }
 
 export function transcriptFiles(p: Profile): string[] {
+  if (p.kind === "antigravity") return antigravityTranscripts(p.home).map((t) => t.path)
   return (
     p.kind === "claude" ? ["projects"] : p.kind === "codex" ? ["sessions", "archived_sessions"] : []
   ).flatMap((dir) => files(realpathSync(p.home), join(p.home, dir)))
@@ -152,7 +155,7 @@ export async function searchThreads(
   if (options.role && !["user", "assistant", "tool", "all"].includes(options.role))
     throw new UsageError("Invalid role")
   const profiles = allowedProfiles(config, env, options.profile, terminal).filter(
-    (p) => p.kind === "claude" || p.kind === "codex",
+    (p) => p.kind !== "opencode",
   )
   const failed: { path: string; error: string }[] = []
   const transcripts: { p: Profile; path: string; size: number }[] = []
@@ -171,7 +174,15 @@ export async function searchThreads(
   }
   const listed: Listed = profiles.map((p) => {
     try {
-      return { p, threads: p.kind === "claude" ? claudeThreads(p) : codexThreads(p) }
+      return {
+        p,
+        threads:
+          p.kind === "claude"
+            ? claudeThreads(p)
+            : p.kind === "antigravity"
+              ? antigravityThreads(p)
+              : codexThreads(p),
+      }
     } catch (e) {
       if (existsSync(p.home)) failed.push({ path: p.home, error: String(e) })
       return { p, threads: [] }
@@ -194,6 +205,7 @@ export async function searchThreads(
       env.CODEX_THREAD_ID,
       env.CLAUDE_CODE_SESSION_ID,
       env.CLAUDE_SESSION_ID,
+      env.ANTIGRAVITY_CONVERSATION_ID,
     ].filter((id): id is string => !!id),
   }
   const cap = options.perSession ?? (options.session ? limit + 1 : 3)
@@ -201,7 +213,7 @@ export async function searchThreads(
     spec,
     transcripts.map(({ p, path, size }, i) => ({
       i,
-      kind: p.kind as "claude" | "codex",
+      kind: p.kind as "claude" | "codex" | "antigravity",
       path,
       size,
     })),

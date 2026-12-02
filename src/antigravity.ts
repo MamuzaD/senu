@@ -18,6 +18,12 @@ export function antigravityGeminiDir(profileHome: string): string {
 export const antigravityBrainDir = (profileHome: string) =>
   join(antigravityGeminiDir(profileHome), APP_DIR, "brain")
 
+export const antigravityConvDir = (profileHome: string) =>
+  join(antigravityGeminiDir(profileHome), APP_DIR, "conversations")
+
+export const antigravityLogDir = (profileHome: string) =>
+  join(antigravityGeminiDir(profileHome), APP_DIR, "log")
+
 export function isValidAntigravitySessionId(id: string): boolean {
   return id.length > 0 && id !== "." && id !== ".." && !id.includes("/") && !id.includes("\\")
 }
@@ -133,3 +139,7 @@ export function antigravityTranscripts(
   }
   return found
 }
+
+/** The session a transcript belongs to: its brain folder's name. */
+export const antigravitySessionId = (transcript: string) =>
+  basename(dirname(dirname(dirname(transcript))))

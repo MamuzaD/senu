@@ -2,6 +2,7 @@ import type { Profile } from "~/config.ts"
 import type { Agent } from "~/detect/manifest.ts"
 import { profileKey } from "~/usage/cache.ts"
 
+import { antigravityMessage, antigravityThreads, antigravityTools } from "./antigravity.ts"
 import { claudeMessage, claudeThreads, claudeTools } from "./claude.ts"
 import { codexMessage, codexThreads, codexTools } from "./codex.ts"
 import { opencodeMessage, opencodeRecords, opencodeThreads, opencodeTools } from "./opencode.ts"
@@ -47,9 +48,13 @@ export function listThreads(profiles: Profile[], only?: Only): Listed {
   const threads: Thread[] = []
   const failed: Listed["failed"] = []
   for (const p of profiles) {
-    if (p.kind === "antigravity") continue
     try {
-      const list = { codex: codexThreads, claude: claudeThreads, opencode: opencodeThreads }[p.kind]
+      const list = {
+        codex: codexThreads,
+        claude: claudeThreads,
+        opencode: opencodeThreads,
+        antigravity: antigravityThreads,
+      }[p.kind]
       threads.push(...list(p, only))
     } catch (e) {
       failed.push({ profile: profileKey(p), error: e instanceof Error ? e.message : String(e) })
@@ -86,7 +91,11 @@ function readTurns(thread: Thread, bytes: number): { turns: Turn[]; more: boolea
     return { turns: turnsOf(records, opencodeMessage, opencodeTools), more }
   }
   const [read, tools] =
-    thread.agent === "codex" ? [codexMessage, codexTools] : [claudeMessage, claudeTools]
+    thread.agent === "codex"
+      ? [codexMessage, codexTools]
+      : thread.agent === "antigravity"
+        ? [antigravityMessage, antigravityTools]
+        : [claudeMessage, claudeTools]
   const { records, more } = readTailRecords(thread.transcript, bytes)
   return {
     turns: turnsOf(records, read, tools),

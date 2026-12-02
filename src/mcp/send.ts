@@ -85,7 +85,10 @@ export async function listAgents(config: Config, threadId?: string) {
           ]
         : [],
     ),
-    unreachable: listThreads(profiles, { ids: new Set(offPane.keys()) }).threads.map((t) => ({
+    unreachable: listThreads(
+      profiles.filter((p) => p.kind === "claude" || p.kind === "codex"),
+      { ids: new Set(offPane.keys()) },
+    ).threads.map((t) => ({
       to: address(t),
       agent: t.agent,
       profile: t.profile,
