@@ -301,7 +301,9 @@ async function processTable(panes: Pane[]): Promise<Proc[] | null> {
 }
 
 const needsArgv = (command: string) =>
-  isRuntime(baseName(command)) || VERSION_COMMAND.test(baseName(command))
+  isRuntime(baseName(command)) ||
+  VERSION_COMMAND.test(baseName(command)) ||
+  /^agy\.\d+/.test(baseName(command))
 const claudeVersionPath = (path: string) =>
   /(?:^|[/\\])claude[/\\]versions[/\\]\d+\.\d+(?:\.\d+)?(?:$|[/\\])/.test(path)
 

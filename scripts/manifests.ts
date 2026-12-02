@@ -1,8 +1,7 @@
 import { rmSync } from "node:fs"
 import { join } from "node:path"
 
-import { AGENTS } from "~/detect/manifest.ts"
-import { refreshAgent } from "~/detect/refresh.ts"
+import { HERDR_AGENTS, refreshAgent } from "~/detect/refresh.ts"
 
 /**
  * Syncs the bundled manifests in src/detect/manifests with herdr's published
@@ -13,7 +12,7 @@ import { refreshAgent } from "~/detect/refresh.ts"
 const dir = join(import.meta.dir, "../src/detect/manifests")
 const check = process.argv.includes("--check")
 
-const outcomes = await Promise.all(AGENTS.map((agent) => refreshAgent(agent, { dir, check })))
+const outcomes = await Promise.all(HERDR_AGENTS.map((agent) => refreshAgent(agent, { dir, check })))
 for (const o of outcomes) {
   // refreshAgent backs up the file it replaces; the repo has git for that.
   rmSync(join(dir, `${o.agent}.toml.bak`), { force: true })

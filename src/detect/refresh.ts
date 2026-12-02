@@ -14,7 +14,6 @@ import { printHelp } from "~/ui/help.ts"
 import { compareVersions } from "~/version.ts"
 
 import {
-  AGENTS,
   ENGINE_VERSION,
   ManifestError,
   matchesAgent,
@@ -23,6 +22,7 @@ import {
   type Agent,
   type Manifest,
 } from "./manifest.ts"
+import antigravityToml from "./manifests/antigravity.toml" with { type: "text" }
 import claudeToml from "./manifests/claude.toml" with { type: "text" }
 import codexToml from "./manifests/codex.toml" with { type: "text" }
 import opencodeToml from "./manifests/opencode.toml" with { type: "text" }
@@ -51,7 +51,9 @@ const BUNDLED: Record<Agent, string> = {
   claude: claudeToml as string,
   codex: codexToml as string,
   opencode: opencodeToml as string,
+  antigravity: antigravityToml as string,
 }
+export const HERDR_AGENTS: Agent[] = ["claude", "codex", "opencode"]
 
 export const stampPath = join(stateDir, "last-sync")
 
@@ -221,7 +223,9 @@ export async function manifestsCommand(
   const stamp = opts.stamp ?? stampPath
   if (flags.includes("--daily") && !check && syncedRecently(stamp, opts.now)) return 0
 
-  const outcomes = await Promise.all(AGENTS.map((agent) => refreshAgent(agent, { ...opts, check })))
+  const outcomes = await Promise.all(
+    HERDR_AGENTS.map((agent) => refreshAgent(agent, { ...opts, check })),
+  )
   for (const o of outcomes) console.log(`${MARK[o.status]} ${o.agent}: ${o.message}`)
 
   const failed = outcomes.some((o) => o.status === "failed")

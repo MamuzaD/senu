@@ -74,7 +74,7 @@ export async function listAgents(config: Config, threadId?: string) {
   }
   return {
     agents: entries.flatMap((e) =>
-      e.live && e.thread && e.agent !== "opencode"
+      e.live && e.thread && (e.agent === "claude" || e.agent === "codex")
         ? [
             {
               ...peer({ ...e, thread: e.thread, live: e.live }),
@@ -124,7 +124,7 @@ export async function sender(
 }
 
 export const agentName = (agent: Thread["agent"]) =>
-  ({ codex: "Codex", claude: "Claude", opencode: "OpenCode" })[agent]
+  ({ codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity" })[agent]
 
 /** A watched question carries its ID so Senu can find the turn that took it. A CLI question
  * gives the recipient an explicit reply address. */

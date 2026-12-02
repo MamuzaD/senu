@@ -211,6 +211,37 @@ const cases: {
     python: "idle",
   },
   { name: "codex-no-title", agent: "codex", state: "unknown", rule: "codex_state_ambiguous" },
+
+  {
+    name: "antigravity-blocked-trust",
+    agent: "antigravity",
+    state: "blocked",
+    rule: "trust_workspace",
+  },
+  {
+    name: "antigravity-blocked-permission",
+    agent: "antigravity",
+    state: "blocked",
+    rule: "permission_prompt",
+  },
+  {
+    name: "antigravity-working",
+    agent: "antigravity",
+    state: "working",
+    rule: "interrupt_hint_working",
+  },
+  {
+    name: "antigravity-idle-plan",
+    agent: "antigravity",
+    state: "idle",
+    rule: "prompt_idle",
+  },
+  {
+    name: "antigravity-idle-after-run",
+    agent: "antigravity",
+    state: "idle",
+    rule: "prompt_idle",
+  },
 ]
 
 describe("pane fixtures", () => {
@@ -218,6 +249,7 @@ describe("pane fixtures", () => {
     claude: bundledManifest("claude"),
     codex: bundledManifest("codex"),
     opencode: bundledManifest("opencode"),
+    antigravity: bundledManifest("antigravity"),
   }
   for (const c of cases) {
     test(`${c.name}: ${c.state}${c.python ? ` (python said ${c.python})` : ""}`, () => {

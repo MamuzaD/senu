@@ -5,6 +5,7 @@ import { join } from "node:path"
 
 import { configDir } from "~/paths.ts"
 
+import antigravityToml from "./manifests/antigravity.toml" with { type: "text" }
 import claudeToml from "./manifests/claude.toml" with { type: "text" }
 import codexToml from "./manifests/codex.toml" with { type: "text" }
 import opencodeToml from "./manifests/opencode.toml" with { type: "text" }
@@ -18,10 +19,10 @@ import { isValidRegion } from "./regions.ts"
  * Validation follows herdr's, so a manifest herdr would reject is rejected here.
  */
 
-export type Agent = "claude" | "codex" | "opencode"
+export type Agent = "claude" | "codex" | "opencode" | "antigravity"
 export type AgentState = "idle" | "working" | "blocked" | "unknown"
 
-export const AGENTS: Agent[] = ["claude", "codex", "opencode"]
+export const AGENTS: Agent[] = ["claude", "codex", "opencode", "antigravity"]
 
 /** The herdr engine revision this port implements (herdr's MANIFEST_ENGINE_VERSION). */
 export const ENGINE_VERSION = 3
@@ -30,6 +31,7 @@ const BUNDLED: Record<Agent, string> = {
   claude: claudeToml as string,
   codex: codexToml as string,
   opencode: opencodeToml as string,
+  antigravity: antigravityToml as string,
 }
 
 export const overrideDir = join(configDir, "detection")
@@ -380,5 +382,6 @@ export function parseAgent(name: string): Agent | null {
   if (n === "claude" || n === "claude-code") return "claude"
   if (n === "codex") return "codex"
   if (n === "opencode" || n === "open-code" || n === "herdr:opencode") return "opencode"
+  if (n === "antigravity" || n === "agy" || /^agy\.\d+\.old$/.test(n)) return "antigravity"
   return null
 }

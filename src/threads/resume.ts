@@ -38,6 +38,7 @@ export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home"
       env: { XDG_DATA_HOME: dirname(t.home) },
     }
   }
+  if (t.agent === "antigravity") throw new ResumeError("Senu can't resume Antigravity threads yet")
   return inProfile(
     { ...t, agent: t.agent },
     t.agent === "codex" ? ["resume", t.sessionId] : ["--resume", t.sessionId],

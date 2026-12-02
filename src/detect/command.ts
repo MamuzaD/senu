@@ -21,7 +21,7 @@ Lists agent panes and their states, or one pane's state, e.g. %8.
 
   explain   print every rule's verdict and the regions it read
   manifest  pull herdr's detection manifests
-  [agent]   claude, codex or opencode; found from the pane if omitted
+  [agent]   claude, codex, opencode or antigravity; found from the pane if omitted
 `
 
 async function readPane(
@@ -47,7 +47,9 @@ async function readPane(
   if (agentArg) {
     agent = parseAgent(agentArg)
     if (!agent) {
-      console.error(`senu ${name}: unknown agent "${agentArg}" (have claude, codex, opencode)`)
+      console.error(
+        `senu ${name}: unknown agent "${agentArg}" (have claude, codex, opencode, antigravity)`,
+      )
       return 2
     }
   }

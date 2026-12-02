@@ -1,0 +1,51 @@
+id = "antigravity"
+version = "2026.12.02.2"
+min_engine_version = 3
+updated_at = "2026-12-02T02:05:00Z"
+aliases = ["agy"]
+
+[[rules]]
+id = "trust_workspace"
+state = "blocked"
+priority = 950
+region = "top_non_empty_lines(20)"
+visible_blocker = true
+any = [
+  { all = [{ contains = ["Do you trust the contents of this project?"] }, { contains = ["↑/↓ Navigate"] }] },
+  { all = [{ contains = ["Accessing workspace:"] }, { contains = ["↑/↓ Navigate"] }, { contains = ["enter Confirm"] }] },
+]
+
+[[rules]]
+id = "permission_prompt"
+state = "blocked"
+priority = 900
+region = "bottom_non_empty_lines(16)"
+visible_blocker = true
+any = [
+  { all = [{ contains = ["Requesting permission for"] }, { contains = ["↑/↓ Navigate"] }] },
+  { all = [{ contains = ["Run this command?"] }, { contains = ["↑/↓ Navigate"] }] },
+]
+
+[[rules]]
+id = "interrupt_hint_working"
+state = "working"
+priority = 500
+region = "bottom_non_empty_lines(12)"
+visible_working = true
+any = [
+  { contains = ["esc to cancel"] },
+  { contains = ["esc to interrupt"] },
+  { contains = ["ctrl+c to cancel"] },
+  { line_regex = ['^\s*[\x{2800}-\x{28FF}]\s+\S'] },
+]
+
+[[rules]]
+id = "prompt_idle"
+state = "idle"
+priority = 100
+region = "bottom_non_empty_lines(8)"
+visible_idle = true
+any = [
+  { contains = ["? for shortcuts"] },
+  { line_regex = ['^\s*[>›]\s*$'] },
+]
