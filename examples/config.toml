@@ -1,11 +1,12 @@
 # ~/.config/senu/config.toml
 # Every key is optional. The values below are the defaults, apart from the example profiles.
 
-# Profiles read by threads, in this order. The usage popup reads Codex and Claude profiles.
-# Without any, senu reads Codex at $CODEX_HOME (or ~/.codex), Claude at ~/.claude,
-# and OpenCode at $XDG_DATA_HOME/opencode (or ~/.local/share/opencode).
+# Profiles read by threads, in this order. The usage popup reads Codex, Claude, and Antigravity
+# profiles. Without any, senu reads Codex at $CODEX_HOME (or ~/.codex), Claude at ~/.claude,
+# OpenCode at $XDG_DATA_HOME/opencode (or ~/.local/share/opencode), and Antigravity at
+# ~/.gemini/antigravity-cli once agy has made it.
 [[profiles]]
-# "codex", "claude", or "opencode"
+# "codex", "claude", "opencode", or "antigravity"
 kind = "codex"
 # Shown in the popup and threads, and picked with `--profile codex-personal`
 name = "personal"
@@ -28,6 +29,12 @@ name = "personal"
 # OpenCode's data directory, containing opencode.db. Must end in /opencode.
 # Omit home to follow XDG_DATA_HOME.
 home = "~/.local/share/opencode"
+
+[[profiles]]
+kind = "antigravity"
+name = "work"
+# The folder passed to `agy --gemini_dir`, or the antigravity-cli folder inside it.
+home = "~/.agy-work"
 
 [usage]
 # The usage popup's scene: "night", "dawn", "day", "dusk", or "auto" to follow local time (dawn

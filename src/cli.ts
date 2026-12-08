@@ -17,7 +17,7 @@ const COMMANDS: Record<string, Command> = {
     runUnconfigured: async (a) => (await import("./config-command.ts")).configCommand(a),
   },
   search: {
-    about: "search saved Claude and Codex threads and messages",
+    about: "search saved Claude, Codex, and Antigravity threads and messages",
     run: async (a, c) => (await import("./search/command.ts")).searchCommand(a, c),
   },
   read: {
@@ -33,7 +33,7 @@ const COMMANDS: Record<string, Command> = {
     run: async (a, c) => (await import("./mcp/send.ts")).sendCommand(a, c),
   },
   vision: {
-    about: "show Codex and Claude usage limits and today's cost",
+    about: "show Codex, Claude, and Antigravity usage limits and today's cost",
     run: async (a, c) => (await import("./usage/command.ts")).usageCommand(a, c),
   },
   watch: {
