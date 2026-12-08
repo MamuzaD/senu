@@ -18,7 +18,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 
 import { createServer } from "~/mcp/command.ts"
-import { codexConfig, installCommand } from "~/mcp/install.ts"
+import { codexConfig, codexConfigWithout, installCommand, uninstallCommand } from "~/mcp/install.ts"
 import {
   addressed,
   agentLocation,
@@ -494,6 +494,41 @@ test("mcp install rewrites only senu's Codex tables and skips missing profiles",
   const before = readFileSync(path, "utf8")
   expect(await installCommand(config, ["/newer/senu"], { claude: null, codex: null })).toBe(0)
   expect(readFileSync(path, "utf8")).toBe(before)
+})
+
+test("mcp uninstall removes only senu's Codex tables and leaves configs without it alone", async () => {
+  const { config } = setup()
+  const path = join(config.profiles[0]!.home, "config.toml")
+  const rest = 'model = "x"\n\n[mcp_servers.other]\ncommand = "other"\n'
+  writeFileSync(path, rest)
+  config.profiles = [config.profiles[0]!]
+  const binaries = { claude: null, codex: "/bin/codex" }
+  expect(await installCommand(config, ["/new/senu"], binaries)).toBe(0)
+  expect(await uninstallCommand(config, binaries)).toBe(0)
+  expect(Bun.TOML.parse(readFileSync(path, "utf8"))).toEqual(Bun.TOML.parse(rest))
+  const after = readFileSync(path, "utf8")
+  expect(await uninstallCommand(config, binaries)).toBe(0)
+  expect(readFileSync(path, "utf8")).toBe(after)
+  expect(codexConfigWithout('mcp_servers.senu.command = "/old"\n')).toBe("")
+  expect(codexConfigWithout('[mcp_servers]\nsenu = { command = "/old" }\n')).toBe("[mcp_servers]\n")
+  expect(() => codexConfigWithout('mcp_servers = { senu = { command = "/old" } }\n')).toThrow(
+    "remove it by hand",
+  )
+})
+
+test("mcp uninstall removes Claude's entry and tells a missing one from a failure", async () => {
+  const { config, root } = setup()
+  const log = join(root, "claude.log")
+  const fake = join(root, "claude")
+  writeFileSync(fake, `#!/bin/sh\necho "$*" >> ${JSON.stringify(log)}\n`)
+  chmodSync(fake, 0o755)
+  config.profiles = [config.profiles[2]!]
+  expect(await uninstallCommand(config, { claude: fake, codex: null })).toBe(0)
+  expect(readFileSync(log, "utf8").trim()).toBe("mcp remove --scope user senu")
+  writeFileSync(fake, "#!/bin/sh\necho 'No MCP server named \"senu\" in user scope' >&2\nexit 1\n")
+  expect(await uninstallCommand(config, { claude: fake, codex: null })).toBe(0)
+  writeFileSync(fake, "#!/bin/sh\necho permission denied >&2\nexit 1\n")
+  expect(await uninstallCommand(config, { claude: fake, codex: null })).toBe(1)
 })
 
 test("a session's announced Senu version replaces its earlier one", () => {

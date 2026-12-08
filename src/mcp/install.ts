@@ -29,9 +29,8 @@ function others(toml: string): unknown {
   }
 }
 
-/** Codex strips an MCP server's environment, so its table pins the profile home and forwards
- * the variables Rex discovery reads. Replaces any earlier `senu` table. */
-export function codexConfig(text: string, command: string[], codexHome: string): string {
+/** The config without senu's tables and keys, checked to have kept everything else. */
+function stripSenu(text: string, next: (rest: string) => string): string {
   const kept: string[] = []
   let ours = false
   let key: RegExp | undefined = ROOT_KEY
@@ -43,7 +42,16 @@ export function codexConfig(text: string, command: string[], codexHome: string):
     }
     if (!ours && !key?.test(line)) kept.push(line)
   }
-  const rest = kept.join("\n").trimEnd()
+  const result = next(kept.join("\n").trimEnd())
+  const before = others(text)
+  if (before !== undefined && !Bun.deepEquals(before, others(result)))
+    throw new Error("config.toml defines senu in a form this cannot replace; remove it and retry")
+  return result
+}
+
+/** Codex strips an MCP server's environment, so its table pins the profile home and forwards
+ * the variables Rex discovery reads. Replaces any earlier `senu` table. */
+export function codexConfig(text: string, command: string[], codexHome: string): string {
   const table = [
     "[mcp_servers.senu]",
     `command = ${JSON.stringify(command[0])}`,
@@ -53,11 +61,24 @@ export function codexConfig(text: string, command: string[], codexHome: string):
     "[mcp_servers.senu.env]",
     `CODEX_HOME = ${JSON.stringify(codexHome)}`,
   ].join("\n")
-  const next = `${rest ? `${rest}\n\n` : ""}${table}\n`
-  const before = others(text)
-  if (before !== undefined && !Bun.deepEquals(before, others(next)))
-    throw new Error("config.toml defines senu in a form this cannot replace; remove it and retry")
-  return next
+  return stripSenu(text, (rest) => `${rest ? `${rest}\n\n` : ""}${table}\n`)
+}
+
+/** The config with senu's entry removed, or null when it has none. */
+export function codexConfigWithout(text: string): string | null {
+  const next = stripSenu(text, (rest) => (rest ? `${rest}\n` : ""))
+  if (hasSenu(next))
+    throw new Error("config.toml defines senu in a form this cannot remove; remove it by hand")
+  return next.trimEnd() === text.trimEnd() ? null : next
+}
+
+function hasSenu(toml: string): boolean {
+  try {
+    const config = Bun.TOML.parse(toml) as { mcp_servers?: Record<string, unknown> }
+    return config.mcp_servers?.senu !== undefined
+  } catch {
+    return false
+  }
 }
 
 function replaceFile(path: string, text: string) {
@@ -67,11 +88,12 @@ function replaceFile(path: string, text: string) {
   renameSync(tmp, target)
 }
 
-async function claude(p: Profile, command: string[], binary: string): Promise<void> {
+/** Runs `claude mcp ...` under the profile's config dir. */
+function claudeMcp(p: Profile, binary: string) {
   // Claude keeps the default profile's servers in ~/.claude.json only while this is unset.
   const { CLAUDE_CONFIG_DIR: _, ...env } = process.env
   if (p.home !== join(home, ".claude")) env.CLAUDE_CONFIG_DIR = p.home
-  const run = async (...args: string[]) => {
+  return async (...args: string[]) => {
     const proc = Bun.spawn([binary, "mcp", ...args], { env, stdout: "pipe", stderr: "pipe" })
     const [out, err, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -80,36 +102,82 @@ async function claude(p: Profile, command: string[], binary: string): Promise<vo
     ])
     if (code) throw new Error(err.trim() || out.trim())
   }
+}
+
+async function claude(p: Profile, command: string[], binary: string): Promise<void> {
+  const run = claudeMcp(p, binary)
   // `add` keeps an existing entry, which would leave a stale binary path in place. `remove`
   // fails when there is none.
   await run("remove", "--scope", "user", "senu").catch(() => {})
   await run("add", "--scope", "user", "senu", "--", ...command, "mcp")
 }
 
-export async function installCommand(
+type Binaries = { claude: string | null; codex: string | null }
+const whichBinaries = (): Binaries => ({ claude: Bun.which("claude"), codex: Bun.which("codex") })
+
+/** Runs `act` for each Claude and Codex profile it can reach, printing a status line for each. */
+async function eachProfile(
   config: Config,
-  command = selfCommand(),
-  binaries = { claude: Bun.which("claude"), codex: Bun.which("codex") },
+  binaries: Binaries,
+  act: (p: Profile, binary: string) => Promise<string>,
 ): Promise<number> {
   let failed = false
   for (const p of config.profiles) {
     if (p.kind !== "claude" && p.kind !== "codex") continue
-    let status = "registered"
+    let status: string
     try {
+      const binary = binaries[p.kind]
       if (!existsSync(p.home)) status = "skipped, no such folder"
-      else if (!binaries[p.kind]) status = `skipped, ${p.kind} is not installed`
-      else if (p.kind === "claude") await claude(p, command, binaries.claude!)
-      else {
-        const path = join(p.home, "config.toml")
-        const text = existsSync(path) ? readFileSync(path, "utf8") : ""
-        replaceFile(path, codexConfig(text, command, p.home))
-      }
+      else if (!binary) status = `skipped, ${p.kind} is not installed`
+      else status = await act(p, binary)
     } catch (e) {
       failed = true
       status = `failed: ${e instanceof Error ? e.message : String(e)}`
     }
     console.log(`${profileKey(p)}  ${status}`)
   }
-  console.log("Restart running sessions to load it.")
   return failed ? 1 : 0
+}
+
+export async function installCommand(
+  config: Config,
+  command = selfCommand(),
+  binaries = whichBinaries(),
+): Promise<number> {
+  const code = await eachProfile(config, binaries, async (p, binary) => {
+    if (p.kind === "claude") await claude(p, command, binary)
+    else {
+      const path = join(p.home, "config.toml")
+      const text = existsSync(path) ? readFileSync(path, "utf8") : ""
+      replaceFile(path, codexConfig(text, command, p.home))
+    }
+    return "registered"
+  })
+  console.log("Restart running sessions to load it.")
+  return code
+}
+
+export async function uninstallCommand(
+  config: Config,
+  binaries = whichBinaries(),
+): Promise<number> {
+  const code = await eachProfile(config, binaries, async (p, binary) => {
+    if (p.kind === "claude") {
+      try {
+        await claudeMcp(p, binary)("remove", "--scope", "user", "senu")
+        return "removed"
+      } catch (e) {
+        if (/no mcp server named|not found/i.test(e instanceof Error ? e.message : ""))
+          return "not registered"
+        throw e
+      }
+    }
+    const path = join(p.home, "config.toml")
+    const next = existsSync(path) ? codexConfigWithout(readFileSync(path, "utf8")) : null
+    if (next === null) return "not registered"
+    replaceFile(path, next)
+    return "removed"
+  })
+  console.log("Restart running sessions to unload it.")
+  return code
 }
