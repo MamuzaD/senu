@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync, readlinkSync } from "node:fs"
 import { basename, join } from "node:path"
 
 import type { Agent } from "~/detect/manifest.ts"
@@ -12,8 +13,21 @@ import type { Mux, Spawned } from "./mux.ts"
 /** tmux started inside a Rex block inherits REX_BLOCK, so tmux wins. */
 export const inRex = () => !process.env.TMUX && !!process.env.REX_BLOCK
 
-// Popups don't get a login shell's PATH
-export const rexBin = () => join(process.env.REX_BIN_DIR ?? "", "rex")
+/**
+ * A WSL shell in a tab of Rex on Windows. Rex hands WSL only REX_BLOCK, not REX_BIN_DIR, and
+ * its server and CLI are Windows programs that can't see WSL's processes.
+ */
+export const onWindowsRex = (env = process.env) =>
+  !!env.WSL_DISTRO_NAME && !!env.REX_BLOCK && !env.REX_BIN_DIR && !env.TMUX
+
+// Popups don't get a login shell's PATH. WSL runs Windows programs only by their .exe name,
+// and a Linux rex there would answer for another server.
+export const rexBin = () =>
+  process.env.REX_BIN_DIR
+    ? join(process.env.REX_BIN_DIR, "rex")
+    : onWindowsRex()
+      ? "rex.exe"
+      : "rex"
 const rex = rexBin
 
 type Host = string | null
@@ -107,13 +121,86 @@ export interface RexAgent {
   record: ProgramRecord | null
 }
 
-async function agentIn(t: ReturnType<typeof terminalsIn>[number]): Promise<RexAgent | null> {
+interface BlockProc {
+  pid: number
+  ppid: number
+  comm: string
+  /** Running in its terminal's foreground process group, not stopped or in the background */
+  foreground: boolean
+}
+
+/** WSL's processes by the Rex block they run in. On Windows, a tab's process tree stops at
+ * wsl.exe, so the REX_BLOCK each process inherits is the only link back to its tab. */
+export function procsByBlock(
+  read: (path: string) => string = (path) => readFileSync(path, "latin1"),
+  pids: () => string[] = () => readdirSync("/proc").filter((d) => /^\d+$/.test(d)),
+): Map<string, BlockProc[]> {
+  const byBlock = new Map<string, BlockProc[]>()
+  for (const pid of pids()) {
+    try {
+      const env = read(`/proc/${pid}/environ`).split("\0")
+      const block = env.find((v) => v.startsWith("REX_BLOCK="))?.slice("REX_BLOCK=".length)
+      // A multiplexer started in the tab passes REX_BLOCK on to panes that aren't the tab's
+      if (!block || env.some((v) => /^(TMUX|STY|ZELLIJ)=/.test(v))) continue
+      const stat = read(`/proc/${pid}/stat`)
+      // comm is in parentheses and may hold spaces or parentheses itself
+      const close = stat.lastIndexOf(")")
+      const [state, ...fields] = stat.slice(close + 2).split(" ")
+      const [ppid, pgrp, , , tpgid] = fields.map(Number)
+      const comm = stat.slice(stat.indexOf("(") + 1, close)
+      const procs = byBlock.get(block) ?? []
+      procs.push({
+        pid: Number(pid),
+        ppid: ppid!,
+        comm,
+        foreground: pgrp === tpgid && !/^[Tt]/.test(state ?? ""),
+      })
+      byBlock.set(block, procs)
+    } catch {
+      // gone, or another user's
+    }
+  }
+  return byBlock
+}
+
+/** The outermost agent in a block's foreground, as a pane's foreground is elsewhere. One that
+ * is suspended, in the background or detached, like a Codex app-server, isn't the tab's. */
+export function blockAgent(
+  procs: BlockProc[],
+  argv: (pid: number) => string[] = processArgv,
+): { pid: number; agent: Agent } | null {
+  const agents = procs.flatMap((p) => {
+    const agent = p.foreground && agentFromProcess(p.comm, () => argv(p.pid))
+    if (agent === "codex" && argv(p.pid).includes("app-server")) return []
+    return agent ? [{ ...p, agent }] : []
+  })
+  const pids = new Set(agents.map((a) => a.pid))
+  const outer = agents.filter((a) => !pids.has(a.ppid)).toSorted((a, b) => a.pid - b.pid)[0]
+  return outer ? { pid: outer.pid, agent: outer.agent } : null
+}
+
+const cwdOf = (pid: number) => {
+  try {
+    return readlinkSync(`/proc/${pid}/cwd`)
+  } catch {
+    return ""
+  }
+}
+
+async function agentIn(
+  t: ReturnType<typeof terminalsIn>[number],
+  wsl?: Map<string, BlockProc[]>,
+): Promise<RexAgent | null> {
   const on = <T>(method: string) =>
     call<T>(
       `com.superlogical.terminal.${method}`,
       { session_id: t.sessionId, block_id: t.blockId, args: {} },
       t.host,
     )
+  if (wsl) {
+    const found = blockAgent(wsl.get(t.blockId) ?? [])
+    return found && described(t, on, found.pid, found.agent, cwdOf(found.pid))
+  }
   const proc = await on<{
     child?: { pid: number } | null
     foreground: {
@@ -132,6 +219,16 @@ async function agentIn(t: ReturnType<typeof terminalsIn>[number]): Promise<RexAg
     : () => processArgv(pid)
   const agent = agentFromProcess(path ?? name, argv)
   if (!agent) return null
+  return described(t, on, proc.child.pid, agent, cwd ?? "")
+}
+
+async function described(
+  t: ReturnType<typeof terminalsIn>[number],
+  on: <T>(method: string) => Promise<T | null>,
+  pid: number,
+  agent: Agent,
+  cwd: string,
+): Promise<RexAgent> {
   const [status, title] = await Promise.all([
     on<{ records: ProgramRecord[] | null }>("program_status"),
     on<{ title: string }>("title"),
@@ -139,13 +236,13 @@ async function agentIn(t: ReturnType<typeof terminalsIn>[number]): Promise<RexAg
   return {
     id: t.id,
     host: t.host,
-    pid: proc.child.pid,
+    pid,
     agent,
     session: t.session,
     windowId: t.windowId,
     windowIndex: t.windowIndex,
     active: t.active,
-    cwd: cwd ?? "",
+    cwd,
     title: title?.title ?? "",
     record: status?.records?.find((r) => !r.id) ?? null,
   }
@@ -182,8 +279,10 @@ async function agentsOn(host: Host): Promise<RexAgent[]> {
       call<View>("session.view", { session_id: s.session_id }, host),
     ),
   )
+  // Windows Rex reports Windows processes, so find this machine's agents from WSL's side
+  const wsl = !host && onWindowsRex() ? procsByBlock() : undefined
   const agents = await Promise.all(
-    views.flatMap((v) => (v ? terminalsIn(v, host) : [])).map(agentIn),
+    views.flatMap((v) => (v ? terminalsIn(v, host) : [])).map((t) => agentIn(t, wsl)),
   )
   return agents.filter((a) => a !== null)
 }
@@ -336,22 +435,70 @@ async function rexInPopup(): Promise<boolean> {
   return !!view && floating(view, process.env.REX_BLOCK ?? "")
 }
 
-export function rexRunArgs(launch: Launch, sessionId: string, flags: string[] = []): string[] {
-  const env = Object.entries(launch.env).map(([k, v]) => `${k}=${v}`)
-  const argv = env.length ? ["env", ...env, ...launch.argv] : launch.argv
+export function rexRunArgs(
+  launch: Launch,
+  sessionId: string,
+  flags: string[] = [],
+  env = process.env,
+  user = onWindowsRex(env) ? whoami() : undefined,
+): string[] {
+  const vars = Object.entries(launch.env).map(([k, v]) => `${k}=${v}`)
+  const argv = vars.length ? ["env", ...vars, ...launch.argv] : launch.argv
+  const distro = onWindowsRex(env) ? env.WSL_DISTRO_NAME : undefined
   // Agents are often only on the interactive shell's PATH, as opencode's installer sets it up
+  if (!distro)
+    return [
+      "run",
+      "--json",
+      "--interactive",
+      "-s",
+      sessionId,
+      "-c",
+      launch.cwd,
+      ...flags,
+      "--",
+      ...argv,
+    ]
+  // Windows Rex would start the agent on Windows, so start it in this distro, as this user rather
+  // than the distro's default. Without --exec, wsl.exe joins the args into one line for the
+  // default shell, which expands "$@". --exec skips the login shell, so one sets up PATH, and
+  // goes back to the folder the launch was checked against in case its startup files cd'd away.
+  // Only sh-like shells take "$@".
+  const shell = env.SHELL && /\/(ba|z|k)?sh$/.test(env.SHELL) ? env.SHELL : "/bin/bash"
+  // Without -u, wsl.exe starts the distro's default user, which may be root
+  if (!user) throw new Error("can't tell which Linux user to start the agent as")
   return [
     "run",
     "--json",
-    "--interactive",
     "-s",
     sessionId,
-    "-c",
-    launch.cwd,
     ...flags,
     "--",
+    "wsl.exe",
+    "-d",
+    distro,
+    "-u",
+    user,
+    "--cd",
+    launch.cwd,
+    "--exec",
+    shell,
+    "-lic",
+    'cd -- "$1" || exit; shift; exec "$@"',
+    "senu",
+    launch.cwd,
     ...argv,
   ]
+}
+
+/** This process's user, which USER may not say when an MCP host strips it or it's stale. */
+function whoami(): string | undefined {
+  try {
+    const out = Bun.spawnSync(["id", "-un"], { stdout: "pipe", stderr: "ignore" })
+    return (out.exitCode === 0 && out.stdout.toString().trim()) || undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** The tab `rex run --json` reports creating, or undefined when its output isn't that. */
@@ -421,7 +568,13 @@ async function rexScreen(id: string): Promise<string> {
 export async function rexOpenWindow(launch: Launch): Promise<boolean> {
   const sessionId = (await here())?.session_id
   if (!sessionId) return false
-  const { ok, out } = await run([rex(), "--autostart=false", ...rexRunArgs(launch, sessionId)])
+  let args: string[]
+  try {
+    args = rexRunArgs(launch, sessionId)
+  } catch {
+    return false
+  }
+  const { ok, out } = await run([rex(), "--autostart=false", ...args])
   if (!ok) return false
   // The agent is already running, so a tab the app can't select still counts; failing here
   // would make a retry start a second copy

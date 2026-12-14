@@ -50,13 +50,14 @@ function stripSenu(text: string, next: (rest: string) => string): string {
 }
 
 /** Codex strips an MCP server's environment, so its table pins the profile home and forwards
- * the variables Rex discovery reads. Replaces any earlier `senu` table. */
+ * the variables Rex discovery reads, and those WSL needs to run Windows Rex. Replaces any
+ * earlier `senu` table. */
 export function codexConfig(text: string, command: string[], codexHome: string): string {
   const table = [
     "[mcp_servers.senu]",
     `command = ${JSON.stringify(command[0])}`,
     `args = ${JSON.stringify([...command.slice(1), "mcp"])}`,
-    'env_vars = ["TMUX", "REX_BLOCK", "REX_SERVER", "REX_BIN_DIR"]',
+    'env_vars = ["TMUX", "REX_BLOCK", "REX_SERVER", "REX_BIN_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP"]',
     "",
     "[mcp_servers.senu.env]",
     `CODEX_HOME = ${JSON.stringify(codexHome)}`,

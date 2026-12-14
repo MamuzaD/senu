@@ -159,7 +159,7 @@ test("a caller sharing its title with other windows launches when they share a s
 })
 
 test("rex run flags go before the command", () => {
-  const args = rexRunArgs({ argv: ["codex"], cwd: "/c", env: {} }, "s", ["--focus=false"])
+  const args = rexRunArgs({ argv: ["codex"], cwd: "/c", env: {} }, "s", ["--focus=false"], {})
   expect(args.slice(-3)).toEqual(["--focus=false", "--", "codex"])
 })
 

@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test"
 
 import {
+  blockAgent,
   floating,
+  onWindowsRex,
   paneId,
+  procsByBlock,
   rexRow,
   rexCreated,
   rexRunArgs,
@@ -158,7 +161,7 @@ test("a rex run reply that isn't the created tab reads as unknown, not as an err
 describe("rexRunArgs", () => {
   test("passes env through env, which rex run has no flag for", () => {
     const launch = { argv: ["codex", "resume", "t"], cwd: "/c", env: { CODEX_HOME: "/h" } }
-    expect(rexRunArgs(launch, "session:a")).toEqual([
+    expect(rexRunArgs(launch, "session:a", [], {})).toEqual([
       "run",
       "--json",
       "--interactive",
@@ -175,8 +178,67 @@ describe("rexRunArgs", () => {
     ])
   })
 
+  test("starts the agent in this WSL distro when Rex runs on Windows", () => {
+    const launch = {
+      argv: ["claude"],
+      cwd: "/home/d/p",
+      env: { CLAUDE_CONFIG_DIR: "/h" },
+    }
+    const env = {
+      WSL_DISTRO_NAME: "Ubuntu",
+      REX_BLOCK: "block:1",
+      SHELL: "/usr/bin/zsh",
+    }
+    expect(rexRunArgs(launch, "s", ["--focus=false"], env, "d")).toEqual([
+      "run",
+      "--json",
+      "-s",
+      "s",
+      "--focus=false",
+      "--",
+      "wsl.exe",
+      "-d",
+      "Ubuntu",
+      "-u",
+      "d",
+      "--cd",
+      "/home/d/p",
+      "--exec",
+      "/usr/bin/zsh",
+      "-lic",
+      'cd -- "$1" || exit; shift; exec "$@"',
+      "senu",
+      "/home/d/p",
+      "env",
+      "CLAUDE_CONFIG_DIR=/h",
+      "claude",
+    ])
+    expect(() => rexRunArgs(launch, "s", [], env, "")).toThrow("Linux user")
+    for (const sh of ["/usr/bin/fish", "/usr/bin/nu"])
+      expect(rexRunArgs(launch, "s", [], { ...env, SHELL: sh })).toContain("/bin/bash")
+  })
+
+  test("the WSL launch script returns to the folder and passes args unchanged", () => {
+    const args = rexRunArgs(
+      { argv: ["printf", "%s|", "a b", "$HOME"], cwd: "/", env: {} },
+      "s",
+      [],
+      {
+        WSL_DISTRO_NAME: "Ubuntu",
+        REX_BLOCK: "block:1",
+        SHELL: "/bin/sh",
+      },
+    )
+    const script = args.slice(args.indexOf("--exec") + 1)
+    // sh rather than -lic, so the test doesn't read this machine's startup files
+    const run = Bun.spawnSync(["/bin/sh", "-c", script[2]!, ...script.slice(3)], { cwd: "/tmp" })
+    expect(run.stdout.toString()).toBe("a b|$HOME|")
+    const away = Bun.spawnSync(["/bin/sh", "-c", script[2]!, "senu", "/missing", "true"])
+    expect(away.exitCode).not.toBe(0)
+  })
+
   test("leaves a launch with no env alone", () => {
-    const args = rexRunArgs({ argv: ["claude"], cwd: "/c", env: {} }, "s")
+    const args = rexRunArgs({ argv: ["claude"], cwd: "/c", env: {} }, "s", [], {})
     expect(args.slice(-2)).toEqual(["--", "claude"])
   })
 })
@@ -184,4 +246,70 @@ describe("rexRunArgs", () => {
 test("paneId carries the session, and the server when it's another one", () => {
   expect(paneId("session:a", "block:1")).toBe("session:a/block:1")
   expect(paneId("session:a", "block:1", "daniel@sr8")).toBe("daniel@sr8//session:a/block:1")
+})
+
+describe("Rex on Windows", () => {
+  test("is a WSL shell with REX_BLOCK but no Linux Rex or tmux", () => {
+    const wsl = { WSL_DISTRO_NAME: "Ubuntu", REX_BLOCK: "block:1" }
+    expect(onWindowsRex(wsl)).toBe(true)
+    expect(onWindowsRex({ ...wsl, REX_BIN_DIR: "/usr/bin" })).toBe(false)
+    expect(onWindowsRex({ ...wsl, TMUX: "/tmp/t" })).toBe(false)
+    expect(onWindowsRex({ REX_BLOCK: "block:1" })).toBe(false)
+  })
+
+  test("groups processes by the REX_BLOCK they inherited, leaving out multiplexer panes", () => {
+    const files: Record<string, string> = {
+      "/proc/10/environ": "HOME=/h\0REX_BLOCK=block:a\0",
+      "/proc/10/stat": "10 (zsh) S 1 10 10 34816 10 4194560",
+      "/proc/11/environ": "REX_BLOCK=block:a\0",
+      "/proc/11/stat": "11 (my (odd) name) T 10 11 10 34816 11 4194560",
+      "/proc/12/environ": "HOME=/h\0",
+      "/proc/12/stat": "12 (sshd) S 1 12",
+      "/proc/14/environ": "REX_BLOCK=block:a\0TMUX=/tmp/tmux-1000/default,1,0\0",
+      "/proc/14/stat": "14 (claude) S 1 14",
+      "/proc/15/environ": "REX_BLOCK=block:a\0STY=99.pts-3.host\0",
+      "/proc/15/stat": "15 (claude) S 1 15 15 34817 15 4194560",
+    }
+    const read = (path: string) => {
+      const f = files[path]
+      if (f === undefined) throw new Error("EACCES")
+      return f
+    }
+    const byBlock = procsByBlock(read, () => ["10", "11", "12", "13", "14", "15"])
+    expect([...byBlock]).toEqual([
+      [
+        "block:a",
+        [
+          { pid: 10, ppid: 1, comm: "zsh", foreground: true },
+          { pid: 11, ppid: 10, comm: "my (odd) name", foreground: false },
+        ],
+      ],
+    ])
+  })
+
+  test("takes the outermost agent in a block", () => {
+    const fg = true
+    const procs = [
+      { pid: 5, ppid: 1, comm: "zsh", foreground: false },
+      { pid: 9, ppid: 7, comm: "claude", foreground: fg },
+      { pid: 7, ppid: 5, comm: "claude", foreground: fg },
+      { pid: 8, ppid: 7, comm: "node", foreground: fg },
+    ]
+    expect(blockAgent(procs, () => [])).toEqual({ pid: 7, agent: "claude" })
+    const zsh = { pid: 5, ppid: 1, comm: "zsh", foreground: fg }
+    expect(blockAgent([zsh], () => [])).toBeNull()
+  })
+
+  test("takes only the foreground agent, not one suspended or detached", () => {
+    const procs = [
+      { pid: 7, ppid: 5, comm: "claude", foreground: false },
+      { pid: 12, ppid: 5, comm: "codex", foreground: true },
+    ]
+    expect(blockAgent(procs, () => [])).toEqual({ pid: 12, agent: "codex" })
+    // A detached app-server outlives its client and isn't the tab's agent
+    expect(blockAgent([procs[0]!], () => [])).toBeNull()
+    // senu's usage probe runs one in the foreground
+    const probe = { pid: 3, ppid: 1, comm: "codex", foreground: true }
+    expect(blockAgent([probe], () => ["codex", "app-server"])).toBeNull()
+  })
 })

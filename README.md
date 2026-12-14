@@ -73,7 +73,7 @@ Run `senu mcp uninstall` if you ran `senu mcp install`, then delete `~/.local/bi
 ## Setup
 
 - **tmux:** Add [`examples/tmux.conf`](examples/tmux.conf) to your `tmux.conf`, reload, and run `senu watch once` to verify it sees your panes. With a custom status bar, add `#{E:@senu_status}` to your window format instead.
-- **Rex:** Add [`examples/rex.lua`](examples/rex.lua) to `init.lua`, bind `senu_threads` and `senu_vision` with `rex.bind`, and enable Remote Control in Settings > Server > Client Info. Status-bar watching, chimes, and `senu scout` are tmux-only.
+- **Rex:** Add [`examples/rex.lua`](examples/rex.lua) to `init.lua`, bind `senu_threads` and `senu_vision` with `rex.bind`, and enable Remote Control in Settings > Server > Client Info. Status-bar watching, chimes, and `senu scout` are tmux-only. On Windows, run senu inside WSL in a Rex WSL tab: it drives the Windows `rex.exe` and starts the agents it launches in the same distro, and the popups run it through `wsl.exe`.
 - **Config:** Optional, at `~/.config/senu/config.toml`. See [`examples/config.toml`](examples/config.toml) or run `senu config --defaults` for `[[profiles]]` and `[privacy] restricted`.
 - **MCP:** Run `senu mcp install` and restart sessions to register `senu` with your Claude and Codex profiles. Set `[privacy] restricted` first if you mix work and personal profiles. Launched agents inherit the caller's permissions and run unsandboxed. Run `senu mcp uninstall` to remove it.
 
