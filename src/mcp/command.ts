@@ -9,6 +9,7 @@ import { printHelp } from "~/ui/help.ts"
 
 import { version } from "../../package.json"
 import { resumeWatch } from "./children.ts"
+import { adoptCallerTab } from "./daemon.ts"
 import { launchAgent } from "./launch.ts"
 import { announce, listAgents, sender, sendMessage } from "./send.ts"
 import { waitForReply } from "./wait.ts"
@@ -36,6 +37,11 @@ export function createServer(config: Config) {
       ].join("\n"),
     },
   )
+  const callerThread = async (extra: { _meta?: unknown }) => {
+    const threadId = callerThreadId(extra)
+    await adoptCallerTab(config, threadId)
+    return threadId
+  }
   const result = (value: unknown) => ({
     content: [{ type: "text" as const, text: JSON.stringify(value) }],
   })
@@ -96,7 +102,7 @@ export function createServer(config: Config) {
       annotations: { readOnlyHint: true },
     },
     async (_args, extra) => {
-      const threadId = callerThreadId(extra)
+      const threadId = await callerThread(extra)
       await announce(config, version, threadId).catch(() => {})
       void resumeWatch(config, threadId).catch(() => {})
       return result(await listAgents(config, threadId))
@@ -117,7 +123,7 @@ export function createServer(config: Config) {
     },
     async ({ to, message, reply_to, wait_ms }, extra) => {
       try {
-        const threadId = callerThreadId(extra)
+        const threadId = await callerThread(extra)
         void announce(config, version, threadId).catch(() => {})
         return result(
           await sendMessage(config, to, message, reply_to, wait_ms, extra.signal, threadId, true),
@@ -149,7 +155,7 @@ export function createServer(config: Config) {
     },
     async (args, extra) => {
       try {
-        return result(await launchAgent(config, args, extra.signal, callerThreadId(extra)))
+        return result(await launchAgent(config, args, extra.signal, await callerThread(extra)))
       } catch (e) {
         return { ...result(e instanceof Error ? e.message : String(e)), isError: true }
       }
@@ -167,7 +173,7 @@ export function createServer(config: Config) {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async ({ message_id, timeout_ms }, extra) => {
-      const threadId = callerThreadId(extra)
+      const threadId = await callerThread(extra)
       // After a restart, a caller that only waits is the one sign of what it's owed
       void resumeWatch(config, threadId).catch(() => {})
       try {

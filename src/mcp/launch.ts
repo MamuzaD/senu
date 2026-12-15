@@ -22,6 +22,7 @@ import {
   prepareCodex,
   threadLevel,
 } from "./codex.ts"
+import { callerUnplaced } from "./daemon.ts"
 import {
   address,
   agentLocation,
@@ -304,6 +305,10 @@ export function checkCodexModel(codexHome: string, model: string) {
   throw new Error(`Codex has no model ${model}; choose one of ${listed.join(", ")}`)
 }
 
+// Rex names sessions by label, which several can share, but its pane ids carry the session's id
+const sessionOf = (l: Live) =>
+  l.paneId.includes("/") ? l.paneId.slice(0, l.paneId.lastIndexOf("/")) : l.session
+
 /** The pane to open a child beside. A daemon-hosted Codex is placed by its title, so another
  * window with the same title leaves it unplaced; any of them will do when they share a session,
  * since the child only opens in the caller's session. */
@@ -315,7 +320,7 @@ export function callerPane(
 ): Live {
   if (placed) return placed
   const [first] = shared
-  if (first && shared.every((l) => l.host === first.host && l.session === first.session))
+  if (first && shared.every((l) => l.host === first.host && sessionOf(l) === sessionOf(first)))
     return first
   if (first)
     throw new Error(
@@ -535,6 +540,10 @@ export async function openLaunch(
       `Claude would stop at its trust prompt in ${cwd}. Ask the user to open Claude there under ${profileKey(profile)} once and trust the folder.`,
     )
   if (input.agent === "codex" && input.model) checkCodexModel(profile.home, input.model)
+  if (callerUnplaced())
+    throw new Error(
+      "Can't tell which terminal runs this Codex thread: Codex's shared app-server started senu, and no single Rex tab or tmux pane shows the thread's title. Try again once its title shows.",
+    )
   const host = mux()
   const { entries: running, sharedTitle } = await listEntries(profiles, false, "live")
   const near = callerPane(

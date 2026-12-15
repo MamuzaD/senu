@@ -91,7 +91,8 @@ export const tmuxMux: Mux = {
   collector: () => new Collector(),
 
   async seen(profiles) {
-    if (!(await tmux("info")).ok)
+    // info needs an attached client, which a daemon-started helper never has
+    if (!(await tmux("list-sessions")).ok)
       return { panes: [], rows: [], ...(await runningThreads(profiles, [])) }
     const panes = listPanes()
     const [{ rows }, running] = await Promise.all([

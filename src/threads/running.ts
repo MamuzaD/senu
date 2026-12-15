@@ -274,6 +274,16 @@ export function codexServers(
   return new Set(pids.filter((pid) => argv(pid).includes("app-server")))
 }
 
+/** Whether a Codex app server, like the shared daemon, started this process. Its environment is
+ * then the server's, from wherever that started, not the calling thread's terminal's. */
+export const underCodexServer = (
+  ppid = process.ppid,
+  argv: (pid: number) => string[] = processArgv,
+) => {
+  const [command = "", ...args] = argv(ppid)
+  return basename(command) === "codex" && args.includes("app-server")
+}
+
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
 // Mirror Codex's status_surfaces.rs + terminal_title.rs: trim, truncate by
@@ -335,7 +345,10 @@ function titleMatches(threads: CodexThreadIdentity[], panes: TitledPane[]) {
     const shown = notice ? notice[1] : pane.oscTitle
     const named = (text: string) =>
       identities.filter(
-        (t) => t.cwd === pane.cwd && [...t.titles].some((title) => text.startsWith(title + " ")),
+        // Codex hides its cwd, and one exec'd straight into its tab has no shell to stand in
+        (t) =>
+          (!pane.cwd || t.cwd === pane.cwd) &&
+          [...t.titles].some((title) => text.startsWith(title + " ")),
       )
     // A thread can be named like the notice itself, and then the title reads both ways
     const unclear = !!notice && named(pane.oscTitle).length > 0

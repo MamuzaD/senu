@@ -4,6 +4,7 @@ import {
   blockAgent,
   floating,
   onWindowsRex,
+  cwdIn,
   paneId,
   procsByBlock,
   rexRow,
@@ -255,6 +256,48 @@ describe("Rex on Windows", () => {
     expect(onWindowsRex({ ...wsl, REX_BIN_DIR: "/usr/bin" })).toBe(false)
     expect(onWindowsRex({ ...wsl, TMUX: "/tmp/t" })).toBe(false)
     expect(onWindowsRex({ REX_BLOCK: "block:1" })).toBe(false)
+  })
+
+  test("includes a Codex daemon's helper in WSL, which has no REX_BLOCK of its own", () => {
+    const wsl = { WSL_DISTRO_NAME: "Ubuntu" }
+    expect(onWindowsRex(wsl, () => true)).toBe(true)
+    expect(onWindowsRex(wsl, () => false)).toBe(false)
+    // The daemon may have started in tmux, and its helper still looks for Windows Rex
+    expect(onWindowsRex({ ...wsl, TMUX: "/tmp/t" }, () => true)).toBe(true)
+    expect(onWindowsRex({ ...wsl, REX_BIN_DIR: "/usr/bin" }, () => true)).toBe(false)
+  })
+
+  test("puts a process that hides its environment, like Codex, in its parent's block", () => {
+    const files: Record<string, string> = {
+      "/proc/10/environ": "REX_BLOCK=block:a\0",
+      "/proc/10/stat": "10 (zsh) S 1 10 10 34816 10 4194560",
+      "/proc/16/stat": "16 (codex) S 10 16 10 34816 16 4194560",
+      "/proc/17/stat": "17 (codex) S 16 16 10 34816 16 4194560",
+      "/proc/20/environ": "REX_BLOCK=block:a\0TMUX=/tmp/tmux-1000/default,1,0\0",
+      "/proc/20/stat": "20 (zsh) S 1 20",
+      "/proc/21/stat": "21 (codex) S 20 21",
+    }
+    const read = (path: string) => {
+      const f = files[path]
+      if (f === undefined) throw new Error("EACCES")
+      return f
+    }
+    const byBlock = procsByBlock(read, () => ["10", "16", "17", "20", "21"])
+    expect(byBlock.get("block:a")?.map((p) => p.pid)).toEqual([10, 16, 17])
+    expect([...byBlock.keys()]).toEqual(["block:a"])
+  })
+
+  test("takes the cwd of the nearest ancestor that shows one", () => {
+    const procs = [
+      { pid: 10, ppid: 1, comm: "zsh", foreground: false },
+      { pid: 16, ppid: 10, comm: "codex", foreground: true },
+    ]
+    const link = (path: string) => {
+      if (path === "/proc/10/cwd") return "/work"
+      throw new Error("EACCES")
+    }
+    expect(cwdIn(16, procs, link)).toBe("/work")
+    expect(cwdIn(99, procs, link)).toBe("")
   })
 
   test("groups processes by the REX_BLOCK they inherited, leaving out multiplexer panes", () => {

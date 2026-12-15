@@ -35,6 +35,14 @@ describe("daemon title matching", () => {
       expect(addCodexTitles(new Map(), [thread], [{ ...pane, ...change }]).size).toBe(0)
   })
 
+  test("matches by title alone a pane whose cwd Codex hid", () => {
+    expect(addCodexTitles(new Map(), [thread], [{ ...pane, cwd: "" }])).toEqual(
+      new Map([[thread.key, "%1"]]),
+    )
+    const elsewhere = { ...thread, key: "codex-work:b", cwd: "/other" }
+    expect(addCodexTitles(new Map(), [thread, elsewhere], [{ ...pane, cwd: "" }]).size).toBe(0)
+  })
+
   test("names the panes an unplaced thread's title matches, when several do", () => {
     const other = { ...thread, key: "codex-work:b" }
     const panes = [pane, { ...pane, id: "%2" }, { ...pane, id: "%3", oscTitle: "Other | work" }]

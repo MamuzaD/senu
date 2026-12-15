@@ -158,6 +158,20 @@ test("a caller sharing its title with other windows launches when they share a s
   )
 })
 
+test("Rex sessions that share a label are still different sessions", () => {
+  const tab = (paneId: string, windowIndex: number) => ({
+    state: "idle" as const,
+    paneId,
+    windowId: `w${windowIndex}`,
+    windowIndex,
+    session: "senu",
+  })
+  const same = [tab("session:1/block:a", 1), tab("session:1/block:b", 2)]
+  expect(callerPane(undefined, same, "Count TODOs", "rex")).toBe(same[0]!)
+  const apart = [tab("session:1/block:a", 1), tab("session:2/block:c", 1)]
+  expect(() => callerPane(undefined, apart, "Count TODOs", "rex")).toThrow("Can't tell")
+})
+
 test("rex run flags go before the command", () => {
   const args = rexRunArgs({ argv: ["codex"], cwd: "/c", env: {} }, "s", ["--focus=false"], {})
   expect(args.slice(-3)).toEqual(["--focus=false", "--", "codex"])

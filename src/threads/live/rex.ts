@@ -6,7 +6,7 @@ import { agentFromProcess, processArgv, run } from "~/detect/panes.ts"
 
 import type { Live } from "../entries.ts"
 import type { Launch } from "../resume.ts"
-import { runningThreads } from "../running.ts"
+import { runningThreads, underCodexServer } from "../running.ts"
 import { attentionOf, screenTail, titleTask, type PaneRow } from "./collect.ts"
 import type { Mux, Spawned } from "./mux.ts"
 
@@ -14,11 +14,12 @@ import type { Mux, Spawned } from "./mux.ts"
 export const inRex = () => !process.env.TMUX && !!process.env.REX_BLOCK
 
 /**
- * A WSL shell in a tab of Rex on Windows. Rex hands WSL only REX_BLOCK, not REX_BIN_DIR, and
- * its server and CLI are Windows programs that can't see WSL's processes.
+ * A WSL shell in a tab of Rex on Windows, or a Codex app server's helper that may serve one,
+ * whatever pane the server started in. Rex hands WSL only REX_BLOCK, not REX_BIN_DIR, and its
+ * server and CLI are Windows programs that can't see WSL's processes.
  */
-export const onWindowsRex = (env = process.env) =>
-  !!env.WSL_DISTRO_NAME && !!env.REX_BLOCK && !env.REX_BIN_DIR && !env.TMUX
+export const onWindowsRex = (env = process.env, hosted = underCodexServer) =>
+  !!env.WSL_DISTRO_NAME && !env.REX_BIN_DIR && ((!!env.REX_BLOCK && !env.TMUX) || hosted())
 
 // Popups don't get a login shell's PATH. WSL runs Windows programs only by their .exe name,
 // and a Linux rex there would answer for another server.
@@ -135,30 +136,45 @@ export function procsByBlock(
   read: (path: string) => string = (path) => readFileSync(path, "latin1"),
   pids: () => string[] = () => readdirSync("/proc").filter((d) => /^\d+$/.test(d)),
 ): Map<string, BlockProc[]> {
-  const byBlock = new Map<string, BlockProc[]>()
+  const all = new Map<number, BlockProc & { block: string | null | undefined }>()
   for (const pid of pids()) {
     try {
-      const env = read(`/proc/${pid}/environ`).split("\0")
-      const block = env.find((v) => v.startsWith("REX_BLOCK="))?.slice("REX_BLOCK=".length)
-      // A multiplexer started in the tab passes REX_BLOCK on to panes that aren't the tab's
-      if (!block || env.some((v) => /^(TMUX|STY|ZELLIJ)=/.test(v))) continue
       const stat = read(`/proc/${pid}/stat`)
       // comm is in parentheses and may hold spaces or parentheses itself
       const close = stat.lastIndexOf(")")
       const [state, ...fields] = stat.slice(close + 2).split(" ")
       const [ppid, pgrp, , , tpgid] = fields.map(Number)
-      const comm = stat.slice(stat.indexOf("(") + 1, close)
-      const procs = byBlock.get(block) ?? []
-      procs.push({
+      let block: string | null | undefined
+      try {
+        const env = read(`/proc/${pid}/environ`).split("\0")
+        // A multiplexer started in the tab passes REX_BLOCK on to panes that aren't the tab's
+        block = env.some((v) => /^(TMUX|STY|ZELLIJ)=/.test(v))
+          ? null
+          : (env.find((v) => v.startsWith("REX_BLOCK="))?.slice("REX_BLOCK=".length) ?? null)
+      } catch {
+        // Codex hides its environment even from its own user, so it's in its parent's tab
+        block = undefined
+      }
+      all.set(Number(pid), {
         pid: Number(pid),
         ppid: ppid!,
-        comm,
+        comm: stat.slice(stat.indexOf("(") + 1, close),
         foreground: pgrp === tpgid && !/^[Tt]/.test(state ?? ""),
+        block,
       })
-      byBlock.set(block, procs)
     } catch {
-      // gone, or another user's
+      // gone
     }
+  }
+  const blockOf = (pid: number, depth = 0): string | null => {
+    const p = all.get(pid)
+    if (!p || depth > 64) return null
+    return p.block === undefined ? blockOf(p.ppid, depth + 1) : p.block
+  }
+  const byBlock = new Map<string, BlockProc[]>()
+  for (const { block: _, ...p } of all.values()) {
+    const block = blockOf(p.pid)
+    if (block) byBlock.set(block, [...(byBlock.get(block) ?? []), p])
   }
   return byBlock
 }
@@ -179,12 +195,21 @@ export function blockAgent(
   return outer ? { pid: outer.pid, agent: outer.agent } : null
 }
 
-const cwdOf = (pid: number) => {
-  try {
-    return readlinkSync(`/proc/${pid}/cwd`)
-  } catch {
-    return ""
+/** Where a process runs, or where its nearest readable ancestor in the block does: Codex hides
+ * its own cwd, and its shell's is usually the same. */
+export function cwdIn(
+  pid: number,
+  procs: BlockProc[],
+  link: (path: string) => string = readlinkSync,
+): string {
+  for (let at: number | undefined = pid, n = 0; at && n < 64; n++) {
+    try {
+      return link(`/proc/${at}/cwd`)
+    } catch {
+      at = procs.find((p) => p.pid === at)?.ppid
+    }
   }
+  return ""
 }
 
 async function agentIn(
@@ -198,11 +223,13 @@ async function agentIn(
       t.host,
     )
   if (wsl) {
-    const found = blockAgent(wsl.get(t.blockId) ?? [])
-    return found && described(t, on, found.pid, found.agent, cwdOf(found.pid))
+    const procs = wsl.get(t.blockId) ?? []
+    const found = blockAgent(procs)
+    return found && described(t, on, found.pid, found.agent, cwdIn(found.pid, procs))
   }
   const proc = await on<{
-    child?: { pid: number } | null
+    child?: { pid: number; cwd?: string } | null
+    ancestors?: { cwd?: string }[]
     foreground: {
       pid: number
       name: string
@@ -219,7 +246,9 @@ async function agentIn(
     : () => processArgv(pid)
   const agent = agentFromProcess(path ?? name, argv)
   if (!agent) return null
-  return described(t, on, proc.child.pid, agent, cwd ?? "")
+  // Codex hides its cwd, so fall back to its shell's
+  const shell = proc.ancestors?.findLast((a) => a.cwd)?.cwd ?? proc.child.cwd
+  return described(t, on, proc.child.pid, agent, cwd ?? shell ?? "")
 }
 
 async function described(
