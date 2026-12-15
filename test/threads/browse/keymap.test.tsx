@@ -494,6 +494,43 @@ test("Esc clears a filter before it quits, and a gone folder is said instead of 
   destroyed.mockRestore()
 })
 
+test("Antigravity threads with an empty or gone cwd still open", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const t = await createTestRenderer({ width: 100, height: 22 })
+  destroy = () => act(() => t.renderer.destroy())
+  const opened: Entry[] = []
+  const agyEntry: Entry = {
+    thread: { sessionId: "agy-1", profile: "antigravity-personal" } as Entry["thread"],
+    agent: "antigravity",
+    title: "Search chats",
+    cwd: "",
+    updatedMs: Date.now(),
+    live: null,
+  }
+  const keymap = createDefaultOpenTuiKeymap(t.renderer)
+  act(() =>
+    createRoot(t.renderer).render(
+      <KeymapProvider keymap={keymap}>
+        <Browser
+          initial={[agyEntry]}
+          load={async () => []}
+          watch={async () => ({ merge: (es) => es, scouting: false })}
+          live={false}
+          preview={false}
+          recentMs={RECENT_MS}
+          jump={async () => {}}
+          onOpen={(e) => opened.push(e)}
+        />
+      </KeymapProvider>,
+    ),
+  )
+  await act(() => t.renderOnce())
+  act(() => t.mockInput.pressEnter())
+  await act(() => t.renderOnce())
+  expect(opened.map((e) => e.title)).toEqual(["Search chats"])
+  expect(t.captureCharFrame()).not.toContain("no longer exists")
+})
+
 test("a click or h/l picks the pane j/k move in, Esc goes back, and K/J move the other", async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const t = await createTestRenderer({ width: 100, height: 22 })

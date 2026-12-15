@@ -28,6 +28,16 @@ export function inProfile(
     : { argv: claude, cwd: p.cwd, env: { CLAUDE_CONFIG_DIR: p.home } }
 }
 
+export function resumeCwd(t: Pick<Thread, "agent" | "cwd">): string {
+  if (t.agent !== "antigravity") return t.cwd
+  if (t.cwd) {
+    try {
+      if (statSync(t.cwd).isDirectory()) return t.cwd
+    } catch {}
+  }
+  return home
+}
+
 export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home">): Launch {
   // OpenCode's shared background service reads its own data directory and ignores the client's
   // XDG_DATA_HOME, so another profile's session needs a private server.
@@ -41,15 +51,9 @@ export function launchFor(t: Pick<Thread, "agent" | "sessionId" | "cwd" | "home"
   }
   if (t.agent === "antigravity") {
     const { args, env, unset } = antigravityLaunch(t.home)
-    let cwd = home
-    if (t.cwd) {
-      try {
-        if (statSync(t.cwd).isDirectory()) cwd = t.cwd
-      } catch {}
-    }
     // `env -u`, like Claude's, so a new window drops them too, not only a run in this terminal.
     const agy = ["agy", ...args, "--resume", t.sessionId]
-    return { argv: ["env", ...unset.flatMap((k) => ["-u", k]), ...agy], cwd, env }
+    return { argv: ["env", ...unset.flatMap((k) => ["-u", k]), ...agy], cwd: resumeCwd(t), env }
   }
   return inProfile(
     { ...t, agent: t.agent },

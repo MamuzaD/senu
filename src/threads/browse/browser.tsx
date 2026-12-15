@@ -21,6 +21,7 @@ import { formatDuration } from "~/usage/format.ts"
 import { copy } from "../clipboard.ts"
 import { mergeLoaded, type Entry, type Scope } from "../entries.ts"
 import { readPins, togglePin, writePins } from "../pins.ts"
+import { resumeCwd } from "../resume.ts"
 import { previewAt, threadKey, type Thread, type ToolKind, type Turn } from "../thread.ts"
 
 const REFRESH_MS = 5000
@@ -952,7 +953,10 @@ export function Browser({
             if (e.live?.host) return void goRemote(e)
             if (live && e.live) return go(e)
             // Said here, so a gone folder doesn't close the browser to report it
-            if (!e.live && e.thread && !existsSync(e.cwd)) return flash(`${e.cwd} no longer exists`)
+            if (!e.live && e.thread) {
+              const cwd = resumeCwd(e)
+              if (!existsSync(cwd)) return flash(`${cwd} no longer exists`)
+            }
             onOpen(e)
             close()
           },
